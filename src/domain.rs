@@ -1,0 +1,360 @@
+//! Validated domain types shared by the HTTP layer and the repositories.
+//!
+//! Request fields are parsed into these newtypes during JSON deserialization
+//! (`#[serde(try_from = "String")]`), so a handler can never receive a blank name
+//! or a malformed phone number. Rows read back from Postgres go through the same
+//! checks (`#[sqlx(try_from = "String")]`).
+
+use std::ops::RangeInclusive;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Maximum length of a seller name in Unicode characters.
+const NAME_MAX_LEN: usize = 200;
+/// Maximum length of the street part of an address in Unicode characters.
+const ADDRESS_LINE_MAX_LEN: usize = 500;
+/// Maximum length of a sub-district, district or province name in Unicode characters.
+const AREA_MAX_LEN: usize = 100;
+/// Maximum length of a postal code in Unicode characters.
+const POSTAL_CODE_MAX_LEN: usize = 16;
+/// Allowed number of digits in a phone number (E.164 allows at most 15).
+const PHONE_DIGITS: RangeInclusive<usize> = 6..=15;
+/// Maximum length of a phone number including `+`, spaces and `-`.
+const PHONE_MAX_LEN: usize = 32;
+/// Country used when a request does not send one.
+const DEFAULT_COUNTRY: &str = "TH";
+
+/// Reasons a raw value fails domain validation.
+///
+/// The `Display` text becomes the client-facing error message. axum prefixes it
+/// with the JSON path (e.g. `address.province: ...`), so it does not name the field.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DomainError {
+    /// A text field is blank or longer than `max` characters.
+    #[error("must be 1-{max} characters and not blank")]
+    Text {
+        /// The field's maximum length in characters.
+        max: usize,
+    },
+    /// The phone number has a wrong digit count or a disallowed character.
+    #[error("must have 6-15 digits, an optional leading '+', and only spaces or '-' between")]
+    Phone,
+    /// The country is not two ASCII letters.
+    #[error("must be a 2-letter ISO 3166-1 country code such as TH")]
+    Country,
+}
+
+/// Return `value` without surrounding whitespace, reusing its buffer when nothing is trimmed.
+fn into_trimmed(value: String) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() == value.len() {
+        value
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Non-blank text of at most `MAX` Unicode characters, stored trimmed.
+///
+/// `MAX` is a const generic: a number that is part of the type, so `Text<100>` and
+/// `Text<200>` are different types checked at compile time (Python has no equivalent).
+/// Serializes as a plain JSON string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Text<const MAX: usize>(String);
+
+impl<const MAX: usize> Text<MAX> {
+    /// Borrow the text as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<const MAX: usize> TryFrom<String> for Text<MAX> {
+    type Error = DomainError;
+
+    /// Trim the value and check its length in characters (not bytes, so Thai text
+    /// is measured fairly).
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::Text` if the trimmed value is empty or longer than `MAX`.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let value = into_trimmed(value);
+        if value.is_empty() || value.chars().count() > MAX {
+            Err(DomainError::Text { max: MAX })
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
+/// Seller display name. Unique per tenant among active sellers, ignoring case.
+pub type SellerName = Text<NAME_MAX_LEN>;
+/// Street part of an address: house number, building, road.
+pub type AddressLine = Text<ADDRESS_LINE_MAX_LEN>;
+/// Sub-district, district or province name.
+pub type AreaName = Text<AREA_MAX_LEN>;
+/// Postal code. Free-form so non-Thai codes such as `SW1A 1AA` fit.
+pub type PostalCode = Text<POSTAL_CODE_MAX_LEN>;
+
+/// A contact phone number such as `+66 81-234-5678` or `021234567`, stored trimmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Phone(String);
+
+impl Phone {
+    /// Borrow the phone number as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Phone {
+    type Error = DomainError;
+
+    /// Check the format: an optional leading `+`, then digits separated by spaces or `-`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::Phone` if the value is too long, has another
+    /// character, or does not have 6-15 digits.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let value = into_trimmed(value);
+        let number = value.strip_prefix('+').unwrap_or(&value);
+        let mut digits = 0;
+        // `all` stops at the first byte the closure rejects; the closure also counts digits.
+        let allowed = number.bytes().all(|byte| match byte {
+            b'0'..=b'9' => {
+                digits += 1;
+                true
+            }
+            b' ' | b'-' => true,
+            _ => false,
+        });
+        if allowed && value.len() <= PHONE_MAX_LEN && PHONE_DIGITS.contains(&digits) {
+            Ok(Self(value))
+        } else {
+            Err(DomainError::Phone)
+        }
+    }
+}
+
+/// ISO 3166-1 alpha-2 country code, stored upper-case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct CountryCode(String);
+
+impl CountryCode {
+    /// Borrow the code as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for CountryCode {
+    /// Thailand (`TH`), the platform's home country.
+    fn default() -> Self {
+        Self(DEFAULT_COUNTRY.to_owned())
+    }
+}
+
+impl TryFrom<String> for CountryCode {
+    type Error = DomainError;
+
+    /// Accept two ASCII letters in any case and store them upper-case.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::Country` for anything else.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let mut value = into_trimmed(value);
+        if value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            value.make_ascii_uppercase();
+            Ok(Self(value))
+        } else {
+            Err(DomainError::Country)
+        }
+    }
+}
+
+/// Identifier of the tenant a seller belongs to. Serialized as a plain UUID string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(transparent)]
+#[sqlx(transparent)]
+pub struct TenantId(pub Uuid);
+
+/// A seller's postal address, nested as `address` in JSON.
+///
+/// `deny_unknown_fields` turns a misspelled field into a 422 instead of silently
+/// dropping it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct Address {
+    /// House number, building and road.
+    #[sqlx(try_from = "String")]
+    pub address_line: AddressLine,
+    /// Sub-district (tambon / khwaeng).
+    #[sqlx(try_from = "String")]
+    pub sub_district: AreaName,
+    /// District (amphoe / khet).
+    #[sqlx(try_from = "String")]
+    pub district: AreaName,
+    /// Province (changwat).
+    #[sqlx(try_from = "String")]
+    pub province: AreaName,
+    /// Postal code.
+    #[sqlx(try_from = "String")]
+    pub postal_code: PostalCode,
+    /// Country code; `TH` when omitted from a request.
+    #[serde(default)]
+    #[sqlx(try_from = "String")]
+    pub country: CountryCode,
+}
+
+/// The editable fields of a seller: the body of `PUT /sellers/{id}`, and part of
+/// the body of `POST /sellers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct SellerDetails {
+    /// Display name.
+    #[sqlx(try_from = "String")]
+    pub name: SellerName,
+    /// Contact phone number.
+    #[sqlx(try_from = "String")]
+    pub phone: Phone,
+    /// Postal address. `flatten` reads it from the same row's columns.
+    #[sqlx(flatten)]
+    pub address: Address,
+}
+
+/// A seller as returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct Seller {
+    /// Time-ordered UUID v7.
+    pub id: Uuid,
+    /// Tenant the seller belongs to. Set at creation and never changed.
+    pub tenant_id: TenantId,
+    /// Editable fields, flattened into the top-level JSON object.
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub details: SellerDetails,
+    /// When the seller was created.
+    pub created_at: DateTime<Utc>,
+    /// When the seller was last modified.
+    pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn text_is_trimmed_and_bounded_in_characters() {
+        let name = SellerName::try_from("  ร้านค้า  ".to_owned()).expect("valid");
+        assert_eq!(name.as_str(), "ร้านค้า");
+        // 200 Thai characters are 600 bytes but still within the character limit.
+        assert!(SellerName::try_from("ก".repeat(NAME_MAX_LEN)).is_ok());
+        for raw in ["", "   ", &"a".repeat(NAME_MAX_LEN + 1)] {
+            assert_eq!(
+                SellerName::try_from(raw.to_owned()),
+                Err(DomainError::Text { max: NAME_MAX_LEN }),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_accepts_common_formats() {
+        for raw in ["0812345678", "+66 81-234-5678", " 02-123-4567 ", "123456"] {
+            let phone = Phone::try_from(raw.to_owned()).expect(raw);
+            assert_eq!(phone.as_str(), raw.trim());
+        }
+    }
+
+    #[test]
+    fn phone_rejects_bad_formats() {
+        for raw in [
+            "",
+            "12345",
+            "1234567890123456",
+            "08-1234-abcd",
+            "66+812345678",
+            "++66812345678",
+            "(02) 123 4567",
+            &format!("0812345678{}", "-".repeat(PHONE_MAX_LEN)),
+        ] {
+            assert_eq!(
+                Phone::try_from(raw.to_owned()),
+                Err(DomainError::Phone),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn country_is_upper_cased_and_defaults_to_th() {
+        let country = CountryCode::try_from(" jp ".to_owned()).expect("valid");
+        assert_eq!(country.as_str(), "JP");
+        assert_eq!(CountryCode::default().as_str(), DEFAULT_COUNTRY);
+        for raw in ["", "T", "THA", "1A", "ไท"] {
+            assert_eq!(
+                CountryCode::try_from(raw.to_owned()),
+                Err(DomainError::Country),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tenant_id_is_a_plain_json_string() {
+        let raw = "0193b3a4-7c00-7000-8000-000000000001";
+        let tenant: TenantId = serde_json::from_value(json!(raw)).expect("valid");
+        assert_eq!(tenant.0.to_string(), raw);
+        assert_eq!(
+            serde_json::to_value(tenant).expect("serializable"),
+            json!(raw)
+        );
+    }
+
+    #[test]
+    fn seller_details_round_trip_with_default_country() {
+        let input = json!({
+            "name": "Shop",
+            "phone": "0812345678",
+            "address": {
+                "address_line": "1 Sukhumvit Rd",
+                "sub_district": "Khlong Toei",
+                "district": "Khlong Toei",
+                "province": "Bangkok",
+                "postal_code": "10110"
+            }
+        });
+        let details: SellerDetails = serde_json::from_value(input.clone()).expect("valid");
+        assert_eq!(details.address.country, CountryCode::default());
+        let mut expected = input;
+        expected["address"]["country"] = json!(DEFAULT_COUNTRY);
+        assert_eq!(
+            serde_json::to_value(&details).expect("serializable"),
+            expected
+        );
+    }
+
+    #[test]
+    fn seller_details_reject_unknown_fields() {
+        let input = json!({
+            "name": "Shop",
+            "phone": "0812345678",
+            "tenant_id": "0193b3a4-7c00-7000-8000-000000000001",
+            "address": {
+                "address_line": "1", "sub_district": "a", "district": "b",
+                "province": "c", "postal_code": "10110"
+            }
+        });
+        assert!(serde_json::from_value::<SellerDetails>(input).is_err());
+    }
+}

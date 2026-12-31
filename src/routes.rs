@@ -1,9 +1,10 @@
-//! HTTP routes and handlers for sellers.
+//! HTTP routes and handlers for sellers and their users.
 //!
 //! The service has no authorisation of its own: the gateway in front of it must
 //! make sure a caller only touches sellers of its own tenant. `POST /sellers` takes
 //! the `tenant_id` in the body, `GET /sellers` can filter by it, and every other
-//! endpoint addresses a seller by its globally unique `id`.
+//! endpoint addresses a seller by its globally unique `id`. The gateway must also keep
+//! a seller from getting another tenant's users: `user_id` is stored without a lookup.
 
 use std::sync::Arc;
 
@@ -11,13 +12,13 @@ use axum::{
     Json, Router,
     extract::{FromRequest, FromRequestParts, State},
     http::StatusCode,
-    routing::get,
+    routing::{delete, get},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    domain::{Address, Phone, Seller, SellerDetails, SellerName, TenantId},
+    domain::{Address, Phone, Seller, SellerDetails, SellerName, SellerUser, TenantId, UserId},
     error::AppError,
     repo::SellerRepository,
 };
@@ -89,12 +90,68 @@ pub struct ListSellersQuery {
     limit: Option<u32>,
 }
 
-/// Response of `GET /sellers`.
+/// Body of `POST /sellers/{id}/users`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddUserRequest {
+    user_id: UserId,
+}
+
+/// Query string of `GET /sellers/{id}/users`.
+#[derive(Debug, Deserialize)]
+pub struct ListUsersQuery {
+    after: Option<Uuid>,
+    limit: Option<u32>,
+}
+
+/// One page of a list endpoint.
 #[derive(Debug, Serialize)]
-pub struct SellerPage {
-    items: Vec<Seller>,
+pub struct Page<T> {
+    items: Vec<T>,
     /// Pass as `after` to fetch the next page; `null` on the last page.
     next_cursor: Option<Uuid>,
+}
+
+/// A validated `limit`: the number of items on a page, `1..=MAX_PAGE_SIZE`.
+#[derive(Debug, Clone, Copy)]
+struct PageSize(u32);
+
+impl PageSize {
+    /// Validate the client's `limit`, or use the default if there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AppError::Validation` if `limit` is out of range.
+    fn new(limit: Option<u32>) -> Result<Self, AppError> {
+        let limit = limit.unwrap_or(DEFAULT_PAGE_SIZE);
+        if (1..=MAX_PAGE_SIZE).contains(&limit) {
+            Ok(Self(limit))
+        } else {
+            Err(AppError::Validation(format!(
+                "limit must be between 1 and {MAX_PAGE_SIZE}"
+            )))
+        }
+    }
+
+    /// Rows to fetch: one more than the page holds. If the extra row comes back,
+    /// another page exists. That avoids a COUNT query.
+    fn fetch_limit(self) -> u32 {
+        self.0 + 1
+    }
+
+    /// Build the page from the rows fetched with `fetch_limit`.
+    ///
+    /// `cursor` returns the id that the list is ordered by.
+    fn page<T>(self, mut items: Vec<T>, cursor: impl Fn(&T) -> Uuid) -> Page<T> {
+        let size = self.0 as usize;
+        let next_cursor = if items.len() > size {
+            items.truncate(size);
+            items.last().map(cursor)
+        } else {
+            None
+        };
+        Page { items, next_cursor }
+    }
 }
 
 /// Build the API router.
@@ -109,6 +166,11 @@ pub fn router<R: SellerRepository>(state: AppState<R>) -> Router {
                 .put(update_seller::<R>)
                 .delete(delete_seller::<R>),
         )
+        .route(
+            "/sellers/{id}/users",
+            get(list_users::<R>).post(add_user::<R>),
+        )
+        .route("/sellers/{id}/users/{user_id}", delete(remove_user::<R>))
         .with_state(state)
 }
 
@@ -131,25 +193,13 @@ async fn create_seller<R: SellerRepository>(
 async fn list_sellers<R: SellerRepository>(
     State(state): State<AppState<R>>,
     AppQuery(query): AppQuery<ListSellersQuery>,
-) -> Result<Json<SellerPage>, AppError> {
-    let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
-    if !(1..=MAX_PAGE_SIZE).contains(&limit) {
-        return Err(AppError::Validation(format!(
-            "limit must be between 1 and {MAX_PAGE_SIZE}"
-        )));
-    }
-    // Fetch one extra row: if it comes back, another page exists. That avoids a COUNT query.
-    let mut items = state
+) -> Result<Json<Page<Seller>>, AppError> {
+    let size = PageSize::new(query.limit)?;
+    let sellers = state
         .repo
-        .list(query.tenant_id, query.after, limit + 1)
+        .list(query.tenant_id, query.after, size.fetch_limit())
         .await?;
-    let next_cursor = if items.len() > limit as usize {
-        items.truncate(limit as usize);
-        items.last().map(|seller| seller.id)
-    } else {
-        None
-    };
-    Ok(Json(SellerPage { items, next_cursor }))
+    Ok(Json(size.page(sellers, |seller| seller.id)))
 }
 
 /// `GET /sellers/{id}`: one seller's information.
@@ -191,6 +241,47 @@ async fn delete_seller<R: SellerRepository>(
     }
 }
 
+/// `GET /sellers/{id}/users`: list a seller's users with keyset pagination.
+async fn list_users<R: SellerRepository>(
+    State(state): State<AppState<R>>,
+    AppPath(seller_id): AppPath<Uuid>,
+    AppQuery(query): AppQuery<ListUsersQuery>,
+) -> Result<Json<Page<SellerUser>>, AppError> {
+    let size = PageSize::new(query.limit)?;
+    let users = state
+        .repo
+        .list_users(seller_id, query.after, size.fetch_limit())
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(size.page(users, |user| user.user_id.as_uuid())))
+}
+
+/// `POST /sellers/{id}/users`: add a user to a seller.
+async fn add_user<R: SellerRepository>(
+    State(state): State<AppState<R>>,
+    AppPath(seller_id): AppPath<Uuid>,
+    AppJson(request): AppJson<AddUserRequest>,
+) -> Result<(StatusCode, Json<SellerUser>), AppError> {
+    let user = state
+        .repo
+        .add_user(seller_id, request.user_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((StatusCode::CREATED, Json(user)))
+}
+
+/// `DELETE /sellers/{id}/users/{user_id}`: remove a user from a seller.
+async fn remove_user<R: SellerRepository>(
+    State(state): State<AppState<R>>,
+    AppPath((seller_id, user_id)): AppPath<(Uuid, UserId)>,
+) -> Result<StatusCode, AppError> {
+    if state.repo.remove_user(seller_id, user_id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::{
@@ -210,6 +301,14 @@ mod tests {
     const OTHER_TENANT: &str = "0193b3a4-7c00-7000-8000-000000000002";
     /// A valid id that no seller has.
     const MISSING_ID: &str = "0193b3a4-7c00-7000-8000-0000000000ff";
+    /// User ids in ascending order.
+    const USERS: [&str; 3] = [
+        "0193b3a4-7c00-7000-8000-00000000000a",
+        "0193b3a4-7c00-7000-8000-00000000000b",
+        "0193b3a4-7c00-7000-8000-00000000000c",
+    ];
+    /// The all-zero UUID, which is not a valid user id.
+    const NIL_ID: &str = "00000000-0000-0000-0000-000000000000";
 
     fn app() -> Router {
         router(AppState::new(Arc::new(InMemoryRepo::default())))
@@ -508,5 +607,223 @@ mod tests {
         let (status, body) = send(&app, Method::GET, "/sellers/not-a-uuid", None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body["error"].is_string());
+    }
+
+    async fn add_user_to(app: &Router, seller_id: &str, user_id: &str) -> (StatusCode, Value) {
+        send(
+            app,
+            Method::POST,
+            &format!("/sellers/{seller_id}/users"),
+            Some(json!({ "user_id": user_id })),
+        )
+        .await
+    }
+
+    async fn remove_user_from(app: &Router, seller_id: &str, user_id: &str) -> StatusCode {
+        let uri = format!("/sellers/{seller_id}/users/{user_id}");
+        send(app, Method::DELETE, &uri, None).await.0
+    }
+
+    /// `GET /sellers/{seller_id}/users{query}`, which must answer 200.
+    async fn users_page(app: &Router, seller_id: &str, query: &str) -> Value {
+        let uri = format!("/sellers/{seller_id}/users{query}");
+        let (status, page) = send(app, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page
+    }
+
+    fn user_ids(page: &Value) -> Vec<&str> {
+        page["items"]
+            .as_array()
+            .expect("items is an array")
+            .iter()
+            .map(|user| user["user_id"].as_str().expect("user_id is a string"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn added_user_is_listed() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        assert_eq!(
+            users_page(&app, &seller, "").await,
+            json!({ "items": [], "next_cursor": null })
+        );
+
+        let (status, added) = add_user_to(&app, &seller, USERS[0]).await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+        assert_eq!(added["user_id"], USERS[0]);
+        assert!(added["created_at"].is_string());
+        assert_eq!(added.as_object().expect("body is an object").len(), 2);
+
+        assert_eq!(
+            users_page(&app, &seller, "").await,
+            json!({ "items": [added], "next_cursor": null })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_is_in_a_seller_once_but_may_be_in_many_sellers() {
+        let app = app();
+        let first = create(&app, "First").await;
+        let second = create(&app, "Second").await;
+        add_user_to(&app, &first, USERS[0]).await;
+
+        let (status, body) = add_user_to(&app, &first, USERS[0]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "user already in seller");
+        assert_eq!(user_ids(&users_page(&app, &first, "").await), [USERS[0]]);
+
+        let (status, _) = add_user_to(&app, &second, USERS[0]).await;
+        assert_eq!(status, StatusCode::CREATED);
+        add_user_to(&app, &second, USERS[1]).await;
+        assert_eq!(user_ids(&users_page(&app, &first, "").await), [USERS[0]]);
+
+        // Removing the user from one seller leaves the other seller's row.
+        assert_eq!(
+            remove_user_from(&app, &first, USERS[0]).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(user_ids(&users_page(&app, &first, "").await).is_empty());
+        assert_eq!(
+            user_ids(&users_page(&app, &second, "").await),
+            [USERS[0], USERS[1]]
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_user_can_be_added_again() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        add_user_to(&app, &seller, USERS[0]).await;
+        assert_eq!(
+            remove_user_from(&app, &seller, USERS[0]).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            remove_user_from(&app, &seller, USERS[0]).await,
+            StatusCode::NOT_FOUND
+        );
+
+        let (status, _) = add_user_to(&app, &seller, USERS[0]).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(user_ids(&users_page(&app, &seller, "").await), [USERS[0]]);
+    }
+
+    #[tokio::test]
+    async fn user_list_pages_in_user_id_order() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        for user in USERS.iter().rev() {
+            add_user_to(&app, &seller, user).await;
+        }
+
+        let first = users_page(&app, &seller, "?limit=2").await;
+        assert_eq!(user_ids(&first), USERS[..2]);
+        assert_eq!(first["next_cursor"], USERS[1]);
+
+        let query = format!("?limit=2&after={}", USERS[1]);
+        let second = users_page(&app, &seller, &query).await;
+        assert_eq!(user_ids(&second), USERS[2..]);
+        assert!(second["next_cursor"].is_null());
+
+        // A page that is exactly full is still the last one.
+        let full = users_page(&app, &seller, "?limit=3").await;
+        assert_eq!(user_ids(&full), USERS);
+        assert!(full["next_cursor"].is_null());
+
+        // Past the last user the seller still exists, so the page is empty, not a 404.
+        let past_end = users_page(&app, &seller, &format!("?after={}", USERS[2])).await;
+        assert!(user_ids(&past_end).is_empty());
+    }
+
+    #[tokio::test]
+    async fn user_list_limit_defaults_to_50_and_allows_100() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        for number in 1..=101_u128 {
+            add_user_to(&app, &seller, &Uuid::from_u128(number).to_string()).await;
+        }
+        for (query, expected) in [("", 50), ("?limit=100", 100)] {
+            let page = users_page(&app, &seller, query).await;
+            assert_eq!(user_ids(&page).len(), expected, "{query}");
+            assert!(page["next_cursor"].is_string(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_user_requests_are_rejected() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        let users = format!("/sellers/{seller}/users");
+        for body in [
+            json!({}),
+            json!({ "user_id": null }),
+            json!({ "user_id": "not-a-uuid" }),
+            json!({ "user_id": NIL_ID }),
+            json!({ "user_id": USERS[0], "role": "admin" }),
+        ] {
+            let (status, error) = send(&app, Method::POST, &users, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+            assert!(error["error"].is_string());
+        }
+        assert!(user_ids(&users_page(&app, &seller, "").await).is_empty());
+
+        for (query, expected) in [
+            ("limit=0", StatusCode::UNPROCESSABLE_ENTITY),
+            ("limit=101", StatusCode::UNPROCESSABLE_ENTITY),
+            ("limit=-1", StatusCode::BAD_REQUEST),
+            ("after=x", StatusCode::BAD_REQUEST),
+        ] {
+            let (status, _) = send(&app, Method::GET, &format!("{users}?{query}"), None).await;
+            assert_eq!(status, expected, "{query}");
+        }
+
+        let (status, _) = send(&app, Method::GET, "/sellers/not-a-uuid/users", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            add_user_to(&app, "not-a-uuid", USERS[0]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        for (seller_id, user_id) in [
+            ("not-a-uuid", USERS[0]),
+            (seller.as_str(), "not-a-uuid"),
+            (seller.as_str(), NIL_ID),
+        ] {
+            assert_eq!(
+                remove_user_from(&app, seller_id, user_id).await,
+                StatusCode::BAD_REQUEST,
+                "{seller_id} {user_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn users_of_a_missing_or_deleted_seller_are_not_found() {
+        let app = app();
+        let deleted = create(&app, "Shop").await;
+        add_user_to(&app, &deleted, USERS[0]).await;
+        let (status, _) = send(&app, Method::DELETE, &format!("/sellers/{deleted}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        for seller in [MISSING_ID, deleted.as_str()] {
+            let uri = format!("/sellers/{seller}/users");
+            let (status, body) = send(&app, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{seller}");
+            assert_eq!(body["error"], "resource not found");
+            // USERS[0] is still stored for the deleted seller: a 404, not a 409.
+            for user in [USERS[0], USERS[1]] {
+                assert_eq!(
+                    add_user_to(&app, seller, user).await.0,
+                    StatusCode::NOT_FOUND,
+                    "{seller} {user}"
+                );
+            }
+            assert_eq!(
+                remove_user_from(&app, seller, USERS[0]).await,
+                StatusCode::NOT_FOUND,
+                "{seller}"
+            );
+        }
     }
 }

@@ -37,6 +37,7 @@ new() { $V request $R "$1" POST /sellers "{\"tenant_id\":\"$2\",\"name\":\"$3\",
 - [Read and list sellers](read-and-list.md): `GET /sellers/{id}`, `GET /sellers`, pagination.
 - [Update a seller](update-seller.md): `PUT /sellers/{id}`.
 - [Delete a seller](delete-seller.md): `DELETE /sellers/{id}`, soft delete, name reuse.
+- [Users of a seller](seller-users.md): `/sellers/{id}/users`, list, add and remove, pagination.
 - [Start and stop the service](start-and-stop.md): configuration, migrations, Docker, shutdown.
 
 Requests that race each other are covered by the `verify-seller-consistency` skill.

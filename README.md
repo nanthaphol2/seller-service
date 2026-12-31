@@ -1,8 +1,8 @@
 # seller-service
 
-HTTP API (Rust, axum, sqlx, Postgres) that manages the platform's sellers: name, contact phone and address, per tenant. Sellers are created, read, listed, replaced and soft-deleted.
+HTTP API (Rust, axum, sqlx, Postgres) that manages the platform's sellers: name, contact phone and address, per tenant. Sellers are created, read, listed, replaced and soft-deleted. The service also records which users belong to each seller.
 
-The service has no authentication of its own. A gateway in front of it must keep each caller to its own tenant's sellers.
+The service has no authentication of its own. A gateway in front of it must keep each caller to its own tenant's sellers and users.
 
 ## Quick start
 
@@ -39,11 +39,12 @@ The server shuts down gracefully on both SIGINT and SIGTERM, so `docker stop` ex
 ├── docs/
 │   └── seller-api-plan.md  design decisions, schema, API details and test list
 ├── migrations/             sqlx migrations, embedded into the binary at compile time
-│   └── 0001_init.sql       sellers table, per-tenant name index, tenant list index
+│   ├── 0001_init.sql       sellers table, per-tenant name index, tenant list index
+│   └── 0002_seller_users.sql  which users belong to which seller
 └── src/
     ├── main.rs             startup: config, pool, migrations, router, graceful shutdown
     ├── config.rs           reads DATABASE_URL and PORT
-    ├── domain.rs           validated types (Text<MAX>, Phone, CountryCode, TenantId) and DTOs
+    ├── domain.rs           validated types (Text<MAX>, Phone, CountryCode, TenantId, UserId) and DTOs
     ├── error.rs            AppError and its mapping to status codes and JSON bodies
     ├── routes.rs           router, request types, handlers and the API tests
     └── repo/
@@ -59,6 +60,7 @@ The server shuts down gracefully on both SIGINT and SIGTERM, so `docker stop` ex
 - **Errors are centralized.** Repositories return `RepoError`, handlers return `AppError`, and `error.rs` turns each into a status code and a `{"error": ...}` body. Internal errors are logged and never sent to the client.
 - **Soft delete.** `DELETE /sellers/{id}` sets `deleted_at`. Every query filters on `deleted_at IS NULL`, so a deleted seller looks like a 404, and its name can be used again.
 - **Tenants.** `tenant_id` is set once on `POST /sellers` and cannot change. Seller names are unique per tenant, ignoring case.
+- **Users of a seller.** A seller has many users, and a user may be in many sellers. `seller_users` stores one row per pair. `user_id` belongs to user-service, so this service does not check that the user exists.
 
 ## API summary
 
@@ -69,6 +71,9 @@ The server shuts down gracefully on both SIGINT and SIGTERM, so `docker stop` ex
 | GET | `/sellers/{id}` | read |
 | PUT | `/sellers/{id}` | replace `name`, `phone` and `address` |
 | DELETE | `/sellers/{id}` | soft delete |
+| GET | `/sellers/{id}/users?limit=&after=` | list the seller's users, keyset pagination |
+| POST | `/sellers/{id}/users` | add a user (`user_id`) |
+| DELETE | `/sellers/{id}/users/{user_id}` | remove a user (hard delete) |
 
 Request and response details, validation rules and status codes are in [`docs/seller-api-plan.md`](docs/seller-api-plan.md).
 

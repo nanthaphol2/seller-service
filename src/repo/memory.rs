@@ -1,11 +1,11 @@
 //! In-memory `SellerRepository` used as a test double for handler tests.
 //!
 //! It mirrors the Postgres semantics the API relies on: case-insensitive name
-//! uniqueness among active sellers of the same tenant only, soft delete, and
-//! keyset pagination ordered by id.
+//! uniqueness among active sellers of the same tenant only, soft delete, keyset
+//! pagination ordered by id, and users that stay stored when their seller is deleted.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     ops::Bound,
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
@@ -14,12 +14,14 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{RepoError, RepoResult, SellerRepository};
-use crate::domain::{Seller, SellerDetails, TenantId};
+use crate::domain::{Seller, SellerDetails, SellerUser, TenantId, UserId};
 
-/// A stored seller row, including the soft-delete marker hidden from the API.
+/// A stored seller row with its users, and the soft-delete marker hidden from the API.
 #[derive(Debug, Clone)]
 struct StoredSeller {
     seller: Seller,
+    /// Sorted by user id, like the `seller_users` primary key.
+    users: BTreeMap<Uuid, SellerUser>,
     deleted_at: Option<DateTime<Utc>>,
 }
 
@@ -49,6 +51,14 @@ impl InMemoryRepo {
 /// Active sellers only.
 fn active(row: &StoredSeller) -> bool {
     row.deleted_at.is_none()
+}
+
+/// The key range "strictly after the cursor", or everything without one.
+fn after_cursor(after: Option<Uuid>) -> (Bound<Uuid>, Bound<Uuid>) {
+    (
+        after.map_or(Bound::Unbounded, Bound::Excluded),
+        Bound::Unbounded,
+    )
 }
 
 /// Whether an active seller of `tenant_id`, other than `except`, already has `name`.
@@ -83,6 +93,7 @@ impl SellerRepository for InMemoryRepo {
         };
         let stored = StoredSeller {
             seller: seller.clone(),
+            users: BTreeMap::new(),
             deleted_at: None,
         };
         rows.insert(seller.id, stored);
@@ -95,14 +106,9 @@ impl SellerRepository for InMemoryRepo {
         after: Option<Uuid>,
         limit: u32,
     ) -> RepoResult<Vec<Seller>> {
-        // `(Excluded, Unbounded)` is the range "strictly after the cursor".
-        let range = (
-            after.map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-        );
         Ok(self
             .read()
-            .range(range)
+            .range(after_cursor(after))
             .map(|(_, row)| row)
             .filter(|row| active(row) && tenant_id.is_none_or(|id| row.seller.tenant_id == id))
             .take(limit as usize)
@@ -149,6 +155,52 @@ impl SellerRepository for InMemoryRepo {
                 row.deleted_at = Some(now);
                 row.seller.updated_at = now;
             })
+            .is_some())
+    }
+
+    async fn add_user(&self, seller_id: Uuid, user_id: UserId) -> RepoResult<Option<SellerUser>> {
+        let mut rows = self.write();
+        let Some(row) = rows.get_mut(&seller_id).filter(|row| active(row)) else {
+            return Ok(None);
+        };
+        // The entry API looks the key up once for both the check and the insert.
+        match row.users.entry(user_id.as_uuid()) {
+            Entry::Occupied(_) => Err(RepoError::UserAlreadyInSeller),
+            Entry::Vacant(slot) => {
+                let user = SellerUser {
+                    user_id,
+                    created_at: Utc::now(),
+                };
+                Ok(Some(slot.insert(user).clone()))
+            }
+        }
+    }
+
+    async fn list_users(
+        &self,
+        seller_id: Uuid,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> RepoResult<Option<Vec<SellerUser>>> {
+        Ok(self
+            .read()
+            .get(&seller_id)
+            .filter(|row| active(row))
+            .map(|row| {
+                row.users
+                    .range(after_cursor(after))
+                    .take(limit as usize)
+                    .map(|(_, user)| user.clone())
+                    .collect()
+            }))
+    }
+
+    async fn remove_user(&self, seller_id: Uuid, user_id: UserId) -> RepoResult<bool> {
+        Ok(self
+            .write()
+            .get_mut(&seller_id)
+            .filter(|row| active(row))
+            .and_then(|row| row.users.remove(&user_id.as_uuid()))
             .is_some())
     }
 }

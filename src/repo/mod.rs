@@ -1,4 +1,4 @@
-//! Storage abstraction for sellers.
+//! Storage abstraction for sellers and their users.
 //!
 //! Handlers depend on the `SellerRepository` trait rather than on Postgres
 //! directly, so tests can swap in the in-memory implementation.
@@ -7,7 +7,7 @@ use std::future::Future;
 
 use uuid::Uuid;
 
-use crate::domain::{Seller, SellerDetails, TenantId};
+use crate::domain::{Seller, SellerDetails, SellerUser, TenantId, UserId};
 
 #[cfg(test)]
 pub mod memory;
@@ -19,6 +19,9 @@ pub enum RepoError {
     /// An active seller of the same tenant already has this name (case-insensitive).
     #[error("seller name already taken")]
     NameTaken,
+    /// The user already belongs to the seller.
+    #[error("user already in seller")]
+    UserAlreadyInSeller,
     /// Any other storage failure.
     #[error(transparent)]
     Backend(#[from] anyhow::Error),
@@ -27,7 +30,7 @@ pub enum RepoError {
 /// Shorthand for repository results.
 pub type RepoResult<T> = Result<T, RepoError>;
 
-/// Persistence operations for sellers.
+/// Persistence operations for sellers and the users that belong to them.
 ///
 /// Every method ignores soft-deleted sellers: to callers they do not exist.
 ///
@@ -80,4 +83,43 @@ pub trait SellerRepository: Send + Sync + 'static {
 
     /// Soft-delete an active seller. Returns `false` if the seller does not exist.
     fn soft_delete(&self, id: Uuid) -> impl Future<Output = RepoResult<bool>> + Send;
+
+    /// Add a user to an active seller.
+    ///
+    /// Returns `Ok(None)` if the seller does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::UserAlreadyInSeller` if the user already belongs to the seller.
+    fn add_user(
+        &self,
+        seller_id: Uuid,
+        user_id: UserId,
+    ) -> impl Future<Output = RepoResult<Option<SellerUser>>> + Send;
+
+    /// List an active seller's users ordered by user id (keyset pagination).
+    ///
+    /// Returns `Ok(None)` if the seller does not exist, and an empty list if it has
+    /// no users after the cursor.
+    ///
+    /// # Arguments
+    ///
+    /// * `seller_id` - The seller whose users to return.
+    /// * `after` - Return only users with an id greater than this.
+    /// * `limit` - Maximum number of users to return.
+    fn list_users(
+        &self,
+        seller_id: Uuid,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> impl Future<Output = RepoResult<Option<Vec<SellerUser>>>> + Send;
+
+    /// Remove a user from an active seller. The row is deleted, not marked.
+    ///
+    /// Returns `false` if the seller does not exist or the user is not in it.
+    fn remove_user(
+        &self,
+        seller_id: Uuid,
+        user_id: UserId,
+    ) -> impl Future<Output = RepoResult<bool>> + Send;
 }

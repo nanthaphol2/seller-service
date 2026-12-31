@@ -47,6 +47,9 @@ pub enum DomainError {
     /// The country is not two ASCII letters.
     #[error("must be a 2-letter ISO 3166-1 country code such as TH")]
     Country,
+    /// The user id is the nil UUID, which paging uses as its start cursor.
+    #[error("must not be the all-zero UUID")]
+    NilUserId,
 }
 
 /// Return `value` without surrounding whitespace, reusing its buffer when nothing is trimmed.
@@ -192,6 +195,37 @@ impl TryFrom<String> for CountryCode {
 #[sqlx(transparent)]
 pub struct TenantId(pub Uuid);
 
+/// Identifier of a user in user-service. Serialized as a plain UUID string.
+///
+/// It is never the nil UUID. This service does not check that the user exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Uuid")]
+pub struct UserId(Uuid);
+
+impl UserId {
+    /// Return the plain UUID, for example to bind it to a query.
+    pub fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl TryFrom<Uuid> for UserId {
+    type Error = DomainError;
+
+    /// Accept every UUID except the nil one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::NilUserId` for the nil (all-zero) UUID.
+    fn try_from(value: Uuid) -> Result<Self, Self::Error> {
+        if value.is_nil() {
+            Err(DomainError::NilUserId)
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
 /// A seller's postal address, nested as `address` in JSON.
 ///
 /// `deny_unknown_fields` turns a misspelled field into a 422 instead of silently
@@ -251,6 +285,16 @@ pub struct Seller {
     pub created_at: DateTime<Utc>,
     /// When the seller was last modified.
     pub updated_at: DateTime<Utc>,
+}
+
+/// A user's membership of a seller, as returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct SellerUser {
+    /// The user, owned by user-service.
+    #[sqlx(try_from = "Uuid")]
+    pub user_id: UserId,
+    /// When the user was added to the seller.
+    pub created_at: DateTime<Utc>,
 }
 
 #[cfg(test)]
@@ -336,6 +380,25 @@ mod tests {
             serde_json::to_value(tenant).expect("serializable"),
             json!(raw)
         );
+    }
+
+    #[test]
+    fn user_id_is_a_plain_json_string_and_never_nil() {
+        let raw = "0193b3a4-7c00-7000-8000-000000000001";
+        let user: UserId = serde_json::from_value(json!(raw)).expect("valid");
+        assert_eq!(user.as_uuid().to_string(), raw);
+        assert_eq!(
+            serde_json::to_value(user).expect("serializable"),
+            json!(raw)
+        );
+
+        assert_eq!(UserId::try_from(Uuid::nil()), Err(DomainError::NilUserId));
+        for bad in [json!(Uuid::nil()), json!("not-a-uuid"), json!(1)] {
+            assert!(
+                serde_json::from_value::<UserId>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

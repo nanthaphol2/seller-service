@@ -33,6 +33,9 @@ The server shuts down gracefully on both SIGINT and SIGTERM, so `docker stop` ex
 ├── Cargo.toml / Cargo.lock
 ├── Dockerfile              multi-stage: rust:slim build, distroless/cc runtime
 ├── .env.example            variables the service reads
+├── .claude/skills/
+│   ├── verify-seller-service/      drives the real API against a disposable Postgres
+│   └── verify-seller-consistency/  TLA+ model of concurrent requests, checked with TLC
 ├── docs/
 │   └── seller-api-plan.md  design decisions, schema, API details and test list
 ├── migrations/             sqlx migrations, embedded into the binary at compile time

@@ -73,7 +73,7 @@ A non-UUID `id`, `tenant_id` or `after` returns 400. Every error body is `{"erro
 The response is the same object plus `id`, `created_at` and `updated_at`, with `country` filled in.
 
 Validation (errors name the field, e.g. `phone: must have 6-15 digits ...`):
-- Text fields are trimmed and must be non-blank. The maximum length is counted in characters, so Thai text is measured fairly: name 200, `address_line` 500, `sub_district`/`district`/`province` 100, `postal_code` 16.
+- Text fields are trimmed, must be non-blank and must not contain U+0000 (Postgres cannot store it). The maximum length is counted in characters, so Thai text is measured fairly: name 200, `address_line` 500, `sub_district`/`district`/`province` 100, `postal_code` 16.
 - `phone`: an optional leading `+`, then digits separated by spaces or `-`. It must have 6-15 digits and at most 32 characters.
 - `country`: two ASCII letters, stored upper-case.
 - Unknown fields are rejected with 422. This includes `tenant_id` in a `PUT` body, so a client cannot believe it moved a seller to another tenant.
@@ -88,12 +88,12 @@ Validation (errors name the field, e.g. `phone: must have 6-15 digits ...`):
 
 ## Tests
 Unit tests run against the in-memory repository with `tower::ServiceExt::oneshot`, so no database is needed.
-- domain: trimming and character-based limits (Thai), phone formats accepted and rejected, country normalisation and default, `TenantId` JSON, `SellerDetails` round trip and unknown-field rejection.
+- domain: trimming and character-based limits (Thai), U+0000 rejected in every field, phone formats accepted and rejected, country normalisation and default, `TenantId` JSON, `SellerDetails` round trip and unknown-field rejection.
 - config: `PORT` parsing.
 - error: status and body for each variant, internal errors do not leak, `RepoError` conversion.
 - routes: create then get; name unique per tenant, ignoring case; invalid bodies (blank name, bad phone, bad country, missing or bad tenant, unknown field) return 422 and create nothing; validation errors name the field; list paginates with `next_cursor` and filters by tenant; bad `limit` returns 422 and bad UUIDs return 400; update replaces fields, keeps `tenant_id` and `created_at`, and bumps `updated_at`; update rejects `tenant_id` and a taken name but allows its own name in another case; delete hides the seller (get, put and delete return 404, list excludes it) and frees the name; unknown and malformed ids.
 
 ## Verification
-1. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (23 tests), and `cargo build` with no warnings.
+1. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (25 tests), and `cargo build` with no warnings.
 2. Against Postgres 17: the migrations apply on startup. Every endpoint was checked with `curl`, including Thai data, a 409 on a case-insensitive duplicate, cursor pagination, a 422 for `tenant_id` in a `PUT` body, a 404 after delete, and reuse of a deleted name. `EXPLAIN` shows an index-only scan on `sellers_tenant_id_idx` for the tenant list.
 3. Docker: the image builds, logs `seller-service listening` on `PORT`, serves requests against the database, and `docker stop` exits 0 in about 0.3 s, with the shutdown log line.

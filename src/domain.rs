@@ -38,6 +38,9 @@ pub enum DomainError {
         /// The field's maximum length in characters.
         max: usize,
     },
+    /// A text field contains U+0000, which Postgres cannot store in a `TEXT` column.
+    #[error("must not contain the NUL character (U+0000)")]
+    NulCharacter,
     /// The phone number has a wrong digit count or a disallowed character.
     #[error("must have 6-15 digits, an optional leading '+', and only spaces or '-' between")]
     Phone,
@@ -80,11 +83,14 @@ impl<const MAX: usize> TryFrom<String> for Text<MAX> {
     ///
     /// # Errors
     ///
-    /// Returns `DomainError::Text` if the trimmed value is empty or longer than `MAX`.
+    /// Returns `DomainError::Text` if the trimmed value is empty or longer than `MAX`,
+    /// and `DomainError::NulCharacter` if it contains U+0000.
     fn try_from(value: String) -> Result<Self, Self::Error> {
         let value = into_trimmed(value);
         if value.is_empty() || value.chars().count() > MAX {
             Err(DomainError::Text { max: MAX })
+        } else if value.contains('\0') {
+            Err(DomainError::NulCharacter)
         } else {
             Ok(Self(value))
         }
@@ -269,6 +275,17 @@ mod tests {
     }
 
     #[test]
+    fn text_rejects_nul_characters() {
+        for raw in ["\0", "a\0b", "\0a", "a\0"] {
+            assert_eq!(
+                SellerName::try_from(raw.to_owned()),
+                Err(DomainError::NulCharacter),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn phone_accepts_common_formats() {
         for raw in ["0812345678", "+66 81-234-5678", " 02-123-4567 ", "123456"] {
             let phone = Phone::try_from(raw.to_owned()).expect(raw);
@@ -342,6 +359,38 @@ mod tests {
             serde_json::to_value(&details).expect("serializable"),
             expected
         );
+    }
+
+    #[test]
+    fn seller_details_reject_nul_in_every_field() {
+        let valid = json!({
+            "name": "Shop",
+            "phone": "0812345678",
+            "address": {
+                "address_line": "1", "sub_district": "a", "district": "b",
+                "province": "c", "postal_code": "10110", "country": "TH"
+            }
+        });
+        assert!(serde_json::from_value::<SellerDetails>(valid.clone()).is_ok());
+        // JSON pointers: `pointer_mut` borrows the nested value so it can be replaced in place.
+        for field in [
+            "/name",
+            "/phone",
+            "/address/address_line",
+            "/address/sub_district",
+            "/address/district",
+            "/address/province",
+            "/address/postal_code",
+            "/address/country",
+        ] {
+            let mut input = valid.clone();
+            let value = input.pointer_mut(field).expect("field exists");
+            *value = json!(format!("{}\0", value.as_str().expect("field is a string")));
+            assert!(
+                serde_json::from_value::<SellerDetails>(input).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

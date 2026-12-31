@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Drives a disposable seller-service + Postgres pair. Run without arguments for usage.
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+usage: verify <command> <run> [args]     <run> is a short name you choose, e.g. create-1
+
+  launch  <run> [--docker]   start Postgres and the service (host binary, or the built image)
+  doctor  <run>              read-only: is this instance ours, current and healthy?
+  request <run> <status> <METHOD> <path> [json]
+                             send a request, save it as evidence, print the body;
+                             exit 1 if the response status is not <status>
+  sql     <run> <query>      run a query in the run's Postgres, save it as evidence
+  stop    <run>              SIGTERM the service, require exit 0, remove the containers
+  json    <path>             read JSON on stdin, print one value, e.g. items.0.id
+
+Evidence: target/verify/<run>/ (kept after stop)
+USAGE
+    exit 2
+}
+
+die() { echo "verify: $*" >&2; exit 1; }
+
+root=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+cd "$root"
+binary=target/debug/seller-service
+
+command=${1:-}
+[[ -n $command && $# -ge 2 ]] || usage
+
+if [[ $command == json ]]; then
+    exec python3 -I -c '
+import json, sys
+value = json.load(sys.stdin)
+for key in sys.argv[1].split("."):
+    value = value[int(key)] if isinstance(value, list) else value[key]
+print(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))' "$2"
+fi
+
+run=$2
+shift 2
+[[ $run =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "run name must be lower-case letters, digits and '-'"
+dir=target/verify/$run
+db=verify-$run-db          # Postgres container
+app=verify-$run-app        # service container (--docker only)
+network=verify-$run-net
+
+# Values that launch recorded for this run.
+load() {
+    [[ -f $dir/state ]] || die "no live run '$run'; use: verify launch $run"
+    # shellcheck source=/dev/null
+    source "$dir/state"
+}
+
+free_port() {
+    python3 -I -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])'
+}
+
+# True while the process that launch started is still running (guards against pid reuse).
+app_alive() {
+    if [[ $mode == docker ]]; then
+        [[ $(docker inspect -f '{{.State.Running}}' "$app" 2>/dev/null) == true ]]
+    else
+        [[ $(readlink "/proc/$pid/exe" 2>/dev/null) == "$root/$binary"* ]]
+    fi
+}
+
+capture_log() {
+    [[ $mode != docker ]] || docker logs "$app" >"$dir/server.log" 2>&1 || true
+}
+
+remove_containers() {
+    docker rm -fv "$app" "$db" >/dev/null 2>&1 || true
+    docker network rm "$network" >/dev/null 2>&1 || true
+}
+
+launch() {
+    local docker_mode=${1:-}
+    [[ -z $docker_mode || $docker_mode == --docker ]] || usage
+    [[ ! -e $dir ]] || die "$dir exists (its evidence is kept); pick another run name"
+    mkdir -p "$dir"
+    git rev-parse HEAD >"$dir/revision"
+    git status --short >>"$dir/revision"
+
+    if [[ $docker_mode ]]; then
+        docker build -t "seller-service:verify-$run" . >"$dir/build.log" 2>&1 \
+            || die "image build failed, see $dir/build.log"
+    else
+        # sqlx::migrate!() does not make cargo notice a newly added migration file.
+        if [[ -n $(find migrations -newer "$binary" 2>/dev/null) ]]; then touch src/main.rs; fi
+        cargo build --locked 2>&1 | tee "$dir/build.log" >&2
+    fi
+
+    trap 'echo "verify: launch failed, removing what it started; see '"$dir"'" >&2
+          [[ -z ${pid:-} ]] || kill "$pid" 2>/dev/null || true
+          docker logs "$app" >"$dir/server.log" 2>&1 || true
+          remove_containers; rm -f "$dir/state"' ERR
+    docker network create "$network" >/dev/null
+    # No password: the port is published on loopback only and the data is disposable.
+    docker run -d --name "$db" --network "$network" -p 127.0.0.1::5432 \
+        -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=sellers postgres:17 >/dev/null
+    # The image's init phase answers on the unix socket only, so ask over TCP.
+    timeout 60 bash -c \
+        "until docker exec $db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 0.3; done"
+
+    port=$(free_port)
+    if [[ $docker_mode ]]; then
+        mode=docker pid=
+        docker run -d --name "$app" --network "$network" -p "127.0.0.1:$port:8080" \
+            -e PORT=8080 -e DATABASE_URL="postgres://postgres@$db:5432/sellers" \
+            "seller-service:verify-$run" >/dev/null
+    else
+        mode=host
+        local db_port
+        db_port=$(docker port "$db" 5432/tcp | cut -d: -f2)
+        # Both variables are set, so dotenvy does not take them from the developer's .env.
+        # The wrapper records the exit code, because `stop` is not the server's parent.
+        DATABASE_URL="postgres://postgres@127.0.0.1:$db_port/sellers" PORT=$port NO_COLOR=1 \
+            RUST_LOG=info,tower_http=debug setsid bash -c '
+                "$1" >"$2/server.log" 2>&1 & echo $! >"$2/pid"; wait $!; echo $? >"$2/exit_code"
+            ' _ "$root/$binary" "$root/$dir" </dev/null >/dev/null 2>&1 &
+        timeout 5 bash -c "until [[ -s $dir/pid ]]; do sleep 0.05; done"
+        pid=$(<"$dir/pid")
+    fi
+    printf 'mode=%s\npid=%s\nport=%s\n' "$mode" "$pid" "$port" >"$dir/state"
+
+    # A 200 from the list endpoint proves that the migrations ran, not only that the port is open.
+    timeout 30 bash -c \
+        "until curl -sf -o /dev/null http://127.0.0.1:$port/sellers; do sleep 0.2; done"
+    trap - ERR
+    capture_log
+    echo "ready: http://127.0.0.1:$port ($mode), evidence in $dir"
+}
+
+doctor() {
+    load
+    local failed=0
+    check() {
+        local label=$1
+        shift
+        if "$@" >/dev/null 2>&1; then echo "ok    $label"; else echo "FAIL  $label"; failed=1; fi
+    }
+    port_is_ours() {
+        if [[ $mode == docker ]]; then
+            docker port "$app" 8080/tcp | grep -q ":$port\$"
+        else
+            ss -ltnp "sport = :$port" | grep -q "pid=$pid,"
+        fi
+    }
+    build_is_current() {
+        if [[ $mode == docker ]]; then
+            local built
+            built=$(docker image inspect -f '{{.Created}}' "seller-service:verify-$run")
+            [[ -z $(find src migrations Cargo.toml Cargo.lock Dockerfile -newermt "$built") ]]
+        else
+            # The running file is replaced by a rebuild, and /proc then says "(deleted)".
+            [[ $(readlink "/proc/$pid/exe") == "$root/$binary" ]] \
+                && [[ -z $(find src migrations Cargo.toml Cargo.lock -newer "$binary") ]]
+        fi
+    }
+    check "service started by this run is alive ($mode)" app_alive
+    check "port $port belongs to it" port_is_ours
+    check "build is newer than src, migrations and Cargo files" build_is_current
+    check "Postgres accepts connections" docker exec "$db" pg_isready -h 127.0.0.1 -U postgres
+    check "migrations are applied" docker exec "$db" psql -U postgres sellers -c 'TABLE sellers LIMIT 0'
+    check "GET /sellers answers 200" curl -sf "http://127.0.0.1:$port/sellers"
+    return $failed
+}
+
+request() {
+    [[ $# -ge 3 ]] || usage
+    load
+    local expected=$1 method=$2 path=$3 body=${4-} file status
+    file=$dir/$(printf '%03d' $(($(find "$dir" -name '[0-9][0-9][0-9]-*' | wc -l) + 1)))-$method.http
+    local args=(-sS -X "$method" -D "$file.headers" -o "$file.body" -w '%{http_code}')
+    [[ $# -lt 4 ]] || args+=(-H 'content-type: application/json' --data-binary @-)
+    status=$(printf '%s' "$body" | curl "${args[@]}" "http://127.0.0.1:$port$path")
+    {
+        printf '%s %s\n%s\n\n' "$method" "$path" "$body"
+        cat "$file.headers"
+        if [[ -f $file.body ]]; then cat "$file.body"; fi
+        echo
+    } >"$file"
+    if [[ -f $file.body ]]; then cat "$file.body"; echo; fi
+    rm -f "$file.headers" "$file.body"
+    echo "$method $path -> $status (expected $expected) [$file]" >&2
+    [[ $status == "$expected" ]]
+}
+
+sql() {
+    [[ $# -eq 1 ]] || usage
+    load
+    local file
+    file=$dir/$(printf '%03d' $(($(find "$dir" -name '[0-9][0-9][0-9]-*' | wc -l) + 1)))-query.sql.txt
+    { printf '%s\n\n' "$1"; docker exec "$db" psql -U postgres sellers -c "$1" 2>&1; } | tee "$file"
+}
+
+stop() {
+    load
+    local code
+    if [[ $mode == docker ]]; then
+        docker stop "$app" >/dev/null
+        code=$(docker inspect -f '{{.State.ExitCode}}' "$app")
+        echo "$code" >"$dir/exit_code"
+        capture_log
+    else
+        if app_alive; then kill -TERM "$pid"; fi
+        timeout 15 bash -c "until [[ -s $dir/exit_code ]]; do sleep 0.1; done" || {
+            if app_alive; then kill -KILL "$pid"; fi
+            echo "no exit within 15 s of SIGTERM" >"$dir/exit_code"
+        }
+        code=$(<"$dir/exit_code")
+    fi
+    remove_containers
+    [[ $mode != docker ]] || docker rmi "seller-service:verify-$run" >/dev/null
+    rm -f "$dir/state" "$dir/pid"
+    echo "service exit code: $code; evidence kept in $dir"
+    [[ $code == 0 ]]
+}
+
+case $command in
+    launch | doctor | request | sql | stop) "$command" "$@" ;;
+    *) usage ;;
+esac

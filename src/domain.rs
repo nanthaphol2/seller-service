@@ -8,7 +8,7 @@
 use std::ops::RangeInclusive;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use sqlx::{
     Decode, Postgres, Type,
     error::BoxDynError,
@@ -365,6 +365,20 @@ pub enum Uom {
     Ml,
 }
 
+/// Read a `Uom` from a JSON string and nothing else.
+///
+/// The derived `Deserialize` also takes serde's map form of an enum (`{"EA": null}`), and
+/// serde_json reports any other type as a syntax error, which axum answers with a 400.
+/// Reading a string first makes both an ordinary type error, which is a 422.
+///
+/// # Errors
+///
+/// Returns the deserializer's error if the value is not a string, or not one of the codes.
+fn uom_from_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uom, D::Error> {
+    // `into_deserializer` wraps the string so that the derived code can read it as input.
+    Uom::deserialize(String::deserialize(deserializer)?.into_deserializer())
+}
+
 /// A price in satang (1/100 baht), never negative. Serialized as a plain JSON integer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "i64")]
@@ -402,6 +416,7 @@ pub struct Sku {
     #[sqlx(try_from = "String")]
     pub sku_name: SkuName,
     /// Unit that the price is for.
+    #[serde(deserialize_with = "uom_from_string")]
     pub uom: Uom,
     /// Price of one unit.
     #[sqlx(try_from = "i64")]

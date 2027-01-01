@@ -1116,6 +1116,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uom_must_be_one_of_the_codes_as_a_json_string() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        let skus = format!("/sellers/{seller}/skus");
+        // Collected rather than asserted one by one, so a failure shows every wrong answer.
+        let mut wrong = Vec::new();
+        for uom in [
+            json!(null),
+            json!(1),
+            json!(true),
+            json!(["EA"]),
+            json!({ "EA": null }),
+            json!("ea"),
+            json!("CASE"),
+        ] {
+            let body = json!({ "sku_name": "Cola", "uom": uom, "price": 1 });
+            let (status, answer) = send(&app, Method::POST, &skus, Some(body)).await;
+            if status != StatusCode::UNPROCESSABLE_ENTITY {
+                wrong.push(format!("{uom} -> {status} {answer}"));
+            }
+        }
+        assert!(wrong.is_empty(), "not 422:\n{}", wrong.join("\n"));
+        assert!(ids(&skus_page(&app, &seller, "").await).is_empty());
+
+        // A wrong code is answered with the codes that work.
+        let (_, error) = add_sku_to(&app, &seller, "Cola", "CASE").await;
+        let message = error["error"].as_str().expect("error is a string");
+        assert!(message.contains("`EA`, `PC`, `PK`"), "{message}");
+    }
+
+    #[tokio::test]
     async fn skus_of_a_missing_or_deleted_seller_are_not_found() {
         let app = app();
         let deleted = create(&app, "Shop").await;

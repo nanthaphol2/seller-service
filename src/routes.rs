@@ -1,4 +1,4 @@
-//! HTTP routes and handlers for sellers and their users.
+//! HTTP routes and handlers for sellers, their users and their SKUs.
 //!
 //! The service has no authorisation of its own: the gateway in front of it must
 //! make sure a caller only touches sellers of its own tenant. `POST /sellers` takes
@@ -12,13 +12,16 @@ use axum::{
     Json, Router,
     extract::{FromRequest, FromRequestParts, State},
     http::StatusCode,
-    routing::{delete, get},
+    routing::{delete, get, put},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    domain::{Address, Phone, Seller, SellerDetails, SellerName, SellerUser, TenantId, UserId},
+    domain::{
+        Address, Phone, Seller, SellerDetails, SellerName, SellerSku, SellerUser, Sku, SkuUpdate,
+        TenantId, UserId,
+    },
     error::AppError,
     repo::SellerRepository,
 };
@@ -97,9 +100,9 @@ pub struct AddUserRequest {
     user_id: UserId,
 }
 
-/// Query string of `GET /sellers/{id}/users`.
+/// Query string of the lists under one seller: `GET /sellers/{id}/users` and `.../skus`.
 #[derive(Debug, Deserialize)]
-pub struct ListUsersQuery {
+pub struct PageQuery {
     after: Option<Uuid>,
     limit: Option<u32>,
 }
@@ -171,6 +174,11 @@ pub fn router<R: SellerRepository>(state: AppState<R>) -> Router {
             get(list_users::<R>).post(add_user::<R>),
         )
         .route("/sellers/{id}/users/{user_id}", delete(remove_user::<R>))
+        .route("/sellers/{id}/skus", get(list_skus::<R>).post(add_sku::<R>))
+        .route(
+            "/sellers/{id}/skus/{sku_id}",
+            put(update_sku::<R>).delete(delete_sku::<R>),
+        )
         .with_state(state)
 }
 
@@ -245,7 +253,7 @@ async fn delete_seller<R: SellerRepository>(
 async fn list_users<R: SellerRepository>(
     State(state): State<AppState<R>>,
     AppPath(seller_id): AppPath<Uuid>,
-    AppQuery(query): AppQuery<ListUsersQuery>,
+    AppQuery(query): AppQuery<PageQuery>,
 ) -> Result<Json<Page<SellerUser>>, AppError> {
     let size = PageSize::new(query.limit)?;
     let users = state
@@ -276,6 +284,61 @@ async fn remove_user<R: SellerRepository>(
     AppPath((seller_id, user_id)): AppPath<(Uuid, UserId)>,
 ) -> Result<StatusCode, AppError> {
     if state.repo.remove_user(seller_id, user_id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
+/// `GET /sellers/{id}/skus`: list a seller's SKUs with keyset pagination.
+async fn list_skus<R: SellerRepository>(
+    State(state): State<AppState<R>>,
+    AppPath(seller_id): AppPath<Uuid>,
+    AppQuery(query): AppQuery<PageQuery>,
+) -> Result<Json<Page<SellerSku>>, AppError> {
+    let size = PageSize::new(query.limit)?;
+    let skus = state
+        .repo
+        .list_skus(seller_id, query.after, size.fetch_limit())
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(size.page(skus, |sku| sku.id)))
+}
+
+/// `POST /sellers/{id}/skus`: add a SKU to a seller.
+async fn add_sku<R: SellerRepository>(
+    State(state): State<AppState<R>>,
+    AppPath(seller_id): AppPath<Uuid>,
+    AppJson(sku): AppJson<Sku>,
+) -> Result<(StatusCode, Json<SellerSku>), AppError> {
+    let sku = state
+        .repo
+        .add_sku(seller_id, &sku)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((StatusCode::CREATED, Json(sku)))
+}
+
+/// `PUT /sellers/{id}/skus/{sku_id}`: replace the price and detail of a SKU.
+async fn update_sku<R: SellerRepository>(
+    State(state): State<AppState<R>>,
+    AppPath((seller_id, sku_id)): AppPath<(Uuid, Uuid)>,
+    AppJson(update): AppJson<SkuUpdate>,
+) -> Result<Json<SellerSku>, AppError> {
+    state
+        .repo
+        .update_sku(seller_id, sku_id, &update)
+        .await?
+        .map(Json)
+        .ok_or(AppError::NotFound)
+}
+
+/// `DELETE /sellers/{id}/skus/{sku_id}`: soft delete.
+async fn delete_sku<R: SellerRepository>(
+    State(state): State<AppState<R>>,
+    AppPath((seller_id, sku_id)): AppPath<(Uuid, Uuid)>,
+) -> Result<StatusCode, AppError> {
+    if state.repo.soft_delete_sku(seller_id, sku_id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound)
@@ -393,7 +456,7 @@ mod tests {
             .as_array()
             .expect("items is an array")
             .iter()
-            .map(|seller| seller["id"].as_str().expect("id is a string"))
+            .map(|item| item["id"].as_str().expect("id is a string"))
             .collect()
     }
 
@@ -821,6 +884,258 @@ mod tests {
             }
             assert_eq!(
                 remove_user_from(&app, seller, USERS[0]).await,
+                StatusCode::NOT_FOUND,
+                "{seller}"
+            );
+        }
+    }
+
+    async fn add_sku_to(
+        app: &Router,
+        seller_id: &str,
+        sku_name: &str,
+        uom: &str,
+    ) -> (StatusCode, Value) {
+        send(
+            app,
+            Method::POST,
+            &format!("/sellers/{seller_id}/skus"),
+            Some(json!({ "sku_name": sku_name, "uom": uom, "price": 1500 })),
+        )
+        .await
+    }
+
+    /// Add a valid SKU, which must answer 201, and return its id.
+    async fn new_sku(app: &Router, seller_id: &str, sku_name: &str, uom: &str) -> String {
+        let (status, body) = add_sku_to(app, seller_id, sku_name, uom).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["id"].as_str().expect("id is a string").to_owned()
+    }
+
+    async fn edit_sku(
+        app: &Router,
+        seller_id: &str,
+        sku_id: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let uri = format!("/sellers/{seller_id}/skus/{sku_id}");
+        send(app, Method::PUT, &uri, Some(body)).await
+    }
+
+    async fn remove_sku(app: &Router, seller_id: &str, sku_id: &str) -> StatusCode {
+        let uri = format!("/sellers/{seller_id}/skus/{sku_id}");
+        send(app, Method::DELETE, &uri, None).await.0
+    }
+
+    /// `GET /sellers/{seller_id}/skus{query}`, which must answer 200.
+    async fn skus_page(app: &Router, seller_id: &str, query: &str) -> Value {
+        let uri = format!("/sellers/{seller_id}/skus{query}");
+        let (status, page) = send(app, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page
+    }
+
+    #[tokio::test]
+    async fn added_sku_is_listed() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        assert_eq!(
+            skus_page(&app, &seller, "").await,
+            json!({ "items": [], "next_cursor": null })
+        );
+
+        let (status, added) = add_sku_to(&app, &seller, " โคล่า ", "EA").await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+        // The whole body, so that no other column can leak into it.
+        assert_eq!(
+            added,
+            json!({
+                "id": added["id"], "sku_name": "โคล่า", "uom": "EA", "price": 1500,
+                "detail": null, "created_at": added["created_at"],
+                "updated_at": added["created_at"]
+            })
+        );
+        assert_eq!(
+            skus_page(&app, &seller, "").await,
+            json!({ "items": [added], "next_cursor": null })
+        );
+    }
+
+    #[tokio::test]
+    async fn skus_are_unique_per_seller_name_and_uom_ignoring_case() {
+        let app = app();
+        let first = create(&app, "First").await;
+        let second = create(&app, "Second").await;
+        let each = new_sku(&app, &first, "Cola", "EA").await;
+
+        let (status, body) = add_sku_to(&app, &first, "COLA", "EA").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "sku already in seller");
+
+        let case = new_sku(&app, &first, "Cola", "CS").await;
+        let other = new_sku(&app, &second, "Cola", "EA").await;
+        assert_eq!(ids(&skus_page(&app, &first, "").await), [each, case]);
+        assert_eq!(ids(&skus_page(&app, &second, "").await), [other]);
+    }
+
+    #[tokio::test]
+    async fn edit_changes_only_price_and_detail() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        let (_, added) = add_sku_to(&app, &seller, "Cola", "EA").await;
+        let id = added["id"].as_str().expect("id is a string");
+
+        let (status, edited) =
+            edit_sku(&app, &seller, id, json!({ "price": 0, "detail": "cold" })).await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_ne!(edited["updated_at"], added["updated_at"]);
+        let mut expected = added.clone();
+        expected["price"] = json!(0);
+        expected["detail"] = json!("cold");
+        expected["updated_at"] = edited["updated_at"].clone();
+        assert_eq!(edited, expected);
+
+        for body in [
+            json!({ "price": 1 }),
+            json!({ "detail": "x" }),
+            json!({ "price": -1, "detail": null }),
+            json!({ "price": 1, "detail": " " }),
+            json!({ "price": 1, "detail": null, "sku_name": "Pepsi" }),
+            json!({ "price": 1, "detail": null, "uom": "CS" }),
+        ] {
+            let (status, error) = edit_sku(&app, &seller, id, body.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} {error}");
+        }
+        assert_eq!(skus_page(&app, &seller, "").await["items"], json!([edited]));
+
+        let (_, cleared) = edit_sku(&app, &seller, id, json!({ "price": 0, "detail": null })).await;
+        assert!(cleared["detail"].is_null());
+    }
+
+    #[tokio::test]
+    async fn deleted_sku_is_hidden_and_can_be_added_again() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        let old = new_sku(&app, &seller, "Cola", "EA").await;
+        assert_eq!(
+            remove_sku(&app, &seller, &old).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(ids(&skus_page(&app, &seller, "").await).is_empty());
+
+        let new = new_sku(&app, &seller, "Cola", "EA").await;
+        assert_ne!(new, old);
+        // The old id stays gone after the SKU is back.
+        assert_eq!(remove_sku(&app, &seller, &old).await, StatusCode::NOT_FOUND);
+        let edit = json!({ "price": 1, "detail": null });
+        assert_eq!(
+            edit_sku(&app, &seller, &old, edit).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(ids(&skus_page(&app, &seller, "").await), [new]);
+    }
+
+    #[tokio::test]
+    async fn a_sku_is_not_found_through_another_seller() {
+        let app = app();
+        let owner = create(&app, "Owner").await;
+        let other = create(&app, "Other").await;
+        let sku = new_sku(&app, &owner, "Cola", "EA").await;
+        let before = skus_page(&app, &owner, "").await;
+
+        let edit = json!({ "price": 1, "detail": null });
+        assert_eq!(
+            edit_sku(&app, &other, &sku, edit).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(remove_sku(&app, &other, &sku).await, StatusCode::NOT_FOUND);
+        assert_eq!(skus_page(&app, &owner, "").await, before);
+    }
+
+    #[tokio::test]
+    async fn sku_list_pages_in_id_order_and_skips_deleted() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        let mut skus = Vec::with_capacity(4);
+        for name in ["a", "b", "c", "d"] {
+            skus.push(new_sku(&app, &seller, name, "EA").await);
+        }
+        remove_sku(&app, &seller, &skus.remove(1)).await;
+
+        let first = skus_page(&app, &seller, "?limit=2").await;
+        assert_eq!(ids(&first), skus[..2]);
+        assert_eq!(first["next_cursor"], skus[1]);
+
+        let second = skus_page(&app, &seller, &format!("?limit=2&after={}", skus[1])).await;
+        assert_eq!(ids(&second), skus[2..]);
+        assert!(second["next_cursor"].is_null());
+
+        // Past the last SKU the seller still exists, so the page is empty, not a 404.
+        let past_end = skus_page(&app, &seller, &format!("?after={}", skus[2])).await;
+        assert!(ids(&past_end).is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_sku_requests_are_rejected() {
+        let app = app();
+        let seller = create(&app, "Shop").await;
+        let skus = format!("/sellers/{seller}/skus");
+        for body in [
+            json!({ "uom": "EA", "price": 1 }),
+            json!({ "sku_name": " ", "uom": "EA", "price": 1 }),
+            json!({ "sku_name": "Cola", "uom": "CASE", "price": 1 }),
+            json!({ "sku_name": "Cola", "uom": "ea", "price": 1 }),
+            json!({ "sku_name": "Cola", "uom": "EA" }),
+            json!({ "sku_name": "Cola", "uom": "EA", "price": -1 }),
+            json!({ "sku_name": "Cola", "uom": "EA", "price": 1.5 }),
+            json!({ "sku_name": "Cola", "uom": "EA", "price": 1, "detail": "" }),
+            json!({ "sku_name": "Cola", "uom": "EA", "price": 1, "id": MISSING_ID }),
+        ] {
+            let (status, error) = send(&app, Method::POST, &skus, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} {error}");
+            assert!(error["error"].is_string());
+        }
+        assert!(ids(&skus_page(&app, &seller, "").await).is_empty());
+
+        for (uri, expected) in [
+            (format!("{skus}?limit=0"), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                format!("{skus}?limit=101"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (format!("{skus}?after=x"), StatusCode::BAD_REQUEST),
+            ("/sellers/x/skus".to_owned(), StatusCode::BAD_REQUEST),
+        ] {
+            let (status, _) = send(&app, Method::GET, &uri, None).await;
+            assert_eq!(status, expected, "{uri}");
+        }
+        assert_eq!(
+            remove_sku(&app, &seller, "x").await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn skus_of_a_missing_or_deleted_seller_are_not_found() {
+        let app = app();
+        let deleted = create(&app, "Shop").await;
+        let sku = new_sku(&app, &deleted, "Cola", "EA").await;
+        let (status, _) = send(&app, Method::DELETE, &format!("/sellers/{deleted}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        for seller in [MISSING_ID, deleted.as_str()] {
+            let uri = format!("/sellers/{seller}/skus");
+            let (status, body) = send(&app, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{seller}");
+            assert_eq!(body["error"], "resource not found");
+            // Cola EA is still stored for the deleted seller: a 404, not a 409.
+            let (status, _) = add_sku_to(&app, seller, "Cola", "EA").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{seller}");
+            let edit = json!({ "price": 1, "detail": null });
+            let (status, _) = edit_sku(&app, seller, &sku, edit).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{seller}");
+            assert_eq!(
+                remove_sku(&app, seller, &sku).await,
                 StatusCode::NOT_FOUND,
                 "{seller}"
             );

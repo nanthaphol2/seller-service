@@ -38,6 +38,8 @@ new() { $V request $R "$1" POST /sellers "{\"tenant_id\":\"$2\",\"name\":\"$3\",
 - [Update a seller](update-seller.md): `PUT /sellers/{id}`.
 - [Delete a seller](delete-seller.md): `DELETE /sellers/{id}`, soft delete, name reuse.
 - [Users of a seller](seller-users.md): `/sellers/{id}/users`, list, add and remove, pagination.
+- [SKUs of a seller](seller-skus.md): `/sellers/{id}/skus`, list, add, edit and soft delete, races.
 - [Start and stop the service](start-and-stop.md): configuration, migrations, Docker, shutdown.
 
-Requests that race each other are covered by the `verify-seller-consistency` skill.
+Requests that race each other are covered by the `verify-seller-consistency` skill
+for the `sellers` table, and by the recipe above for SKUs.

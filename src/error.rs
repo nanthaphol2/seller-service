@@ -17,10 +17,12 @@ use crate::repo::RepoError;
 /// converts the source error into `AppError` automatically.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    /// The seller does not exist or has been soft-deleted, or the user is not in it.
+    /// The seller does not exist or has been soft-deleted, or the user or
+    /// SKU is not in it.
     #[error("resource not found")]
     NotFound,
-    /// A unique value already exists: a seller name in a tenant, or a user in a seller.
+    /// A unique value already exists: a seller name in a tenant, or a user or SKU in a
+    /// seller.
     #[error("{0}")]
     Conflict(&'static str),
     /// The request was well-formed but semantically invalid.
@@ -45,6 +47,7 @@ impl From<RepoError> for AppError {
         match error {
             RepoError::NameTaken => Self::Conflict("seller name already taken"),
             RepoError::UserAlreadyInSeller => Self::Conflict("user already in seller"),
+            RepoError::SkuAlreadyInSeller => Self::Conflict("sku already in seller"),
             RepoError::Backend(source) => Self::Internal(source),
         }
     }
@@ -140,6 +143,10 @@ mod tests {
         assert!(matches!(
             AppError::from(RepoError::UserAlreadyInSeller),
             AppError::Conflict("user already in seller")
+        ));
+        assert!(matches!(
+            AppError::from(RepoError::SkuAlreadyInSeller),
+            AppError::Conflict("sku already in seller")
         ));
         assert!(matches!(
             AppError::from(RepoError::Backend(anyhow::anyhow!("boom"))),

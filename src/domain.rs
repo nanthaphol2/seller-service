@@ -9,6 +9,11 @@ use std::ops::RangeInclusive;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::{
+    Decode, Postgres, Type,
+    error::BoxDynError,
+    postgres::{PgTypeInfo, PgValueRef},
+};
 use uuid::Uuid;
 
 /// Maximum length of a seller name in Unicode characters.
@@ -23,6 +28,10 @@ const POSTAL_CODE_MAX_LEN: usize = 16;
 const PHONE_DIGITS: RangeInclusive<usize> = 6..=15;
 /// Maximum length of a phone number including `+`, spaces and `-`.
 const PHONE_MAX_LEN: usize = 32;
+/// Maximum length of a SKU name in Unicode characters.
+const SKU_NAME_MAX_LEN: usize = 200;
+/// Maximum length of a SKU's detail text in Unicode characters.
+const SKU_DETAIL_MAX_LEN: usize = 2000;
 /// Country used when a request does not send one.
 const DEFAULT_COUNTRY: &str = "TH";
 
@@ -50,6 +59,9 @@ pub enum DomainError {
     /// The user id is the nil UUID, which paging uses as its start cursor.
     #[error("must not be the all-zero UUID")]
     NilUserId,
+    /// The price is below zero.
+    #[error("must not be negative")]
+    NegativePrice,
 }
 
 /// Return `value` without surrounding whitespace, reusing its buffer when nothing is trimmed.
@@ -100,6 +112,22 @@ impl<const MAX: usize> TryFrom<String> for Text<MAX> {
     }
 }
 
+// The two impls below let sqlx read `Option<Text<MAX>>` from a nullable column, which
+// `#[sqlx(try_from = "String")]` cannot do. They apply the same checks.
+impl<const MAX: usize> Type<Postgres> for Text<MAX> {
+    fn type_info() -> PgTypeInfo {
+        <String as Type<Postgres>>::type_info()
+    }
+}
+
+impl<'r, const MAX: usize> Decode<'r, Postgres> for Text<MAX> {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        Ok(Self::try_from(<String as Decode<Postgres>>::decode(
+            value,
+        )?)?)
+    }
+}
+
 /// Seller display name. Unique per tenant among active sellers, ignoring case.
 pub type SellerName = Text<NAME_MAX_LEN>;
 /// Street part of an address: house number, building, road.
@@ -108,6 +136,10 @@ pub type AddressLine = Text<ADDRESS_LINE_MAX_LEN>;
 pub type AreaName = Text<AREA_MAX_LEN>;
 /// Postal code. Free-form so non-Thai codes such as `SW1A 1AA` fit.
 pub type PostalCode = Text<POSTAL_CODE_MAX_LEN>;
+/// SKU name. Unique per seller and unit among active SKUs, ignoring case.
+pub type SkuName = Text<SKU_NAME_MAX_LEN>;
+/// Free-form description of a SKU.
+pub type SkuDetail = Text<SKU_DETAIL_MAX_LEN>;
 
 /// A contact phone number such as `+66 81-234-5678` or `021234567`, stored trimmed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +329,116 @@ pub struct SellerUser {
     pub created_at: DateTime<Utc>,
 }
 
+/// Unit of measure of a SKU. Every code is a unit of its own.
+///
+/// The variants are the exact upper-case codes in JSON (`"EA"`) and in the `uom`
+/// column. The derives generate both conversions, so the list exists only here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "UPPERCASE")]
+#[sqlx(type_name = "text", rename_all = "UPPERCASE")]
+pub enum Uom {
+    /// Each.
+    Ea,
+    /// Piece.
+    Pc,
+    /// Pack.
+    Pk,
+    /// Box.
+    Box,
+    /// Case.
+    Cs,
+    /// Set.
+    Set,
+    /// Dozen.
+    Dz,
+    /// Roll.
+    Rol,
+    /// Bag.
+    Bag,
+    /// Kilogram.
+    Kg,
+    /// Gram.
+    G,
+    /// Litre.
+    L,
+    /// Millilitre.
+    Ml,
+}
+
+/// A price in satang (1/100 baht), never negative. Serialized as a plain JSON integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct Price(i64);
+
+impl Price {
+    /// Return the amount in satang, for example to bind it to a query.
+    pub fn satang(self) -> i64 {
+        self.0
+    }
+}
+
+impl TryFrom<i64> for Price {
+    type Error = DomainError;
+
+    /// Accept zero and every positive amount.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DomainError::NegativePrice` for an amount below zero.
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        if value < 0 {
+            Err(DomainError::NegativePrice)
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
+/// What a seller offers: the body of `POST /sellers/{id}/skus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct Sku {
+    /// Name of the product.
+    #[sqlx(try_from = "String")]
+    pub sku_name: SkuName,
+    /// Unit that the price is for.
+    pub uom: Uom,
+    /// Price of one unit.
+    #[sqlx(try_from = "i64")]
+    pub price: Price,
+    /// Optional description; `None` when omitted from a request.
+    pub detail: Option<SkuDetail>,
+}
+
+/// The editable fields of a SKU: the body of `PUT /sellers/{id}/skus/{sku_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkuUpdate {
+    /// New price of one unit.
+    pub price: Price,
+    /// New description, or `None` to clear it.
+    ///
+    /// serde treats a missing `Option` field as `None`. Naming the deserializer turns
+    /// that off, so a request that leaves `detail` out fails instead of clearing it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub detail: Option<SkuDetail>,
+}
+
+/// One SKU of a seller, as returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct SellerSku {
+    /// Time-ordered UUID v7.
+    pub id: Uuid,
+    /// Name, unit, price and detail, flattened into the top-level JSON object.
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub sku: Sku,
+    /// When the SKU was added to the seller.
+    pub created_at: DateTime<Utc>,
+    /// When the SKU was last modified.
+    pub updated_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -399,6 +541,53 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn uom_accepts_exactly_the_listed_codes() {
+        for code in [
+            "EA", "PC", "PK", "BOX", "CS", "SET", "DZ", "ROL", "BAG", "KG", "G", "L", "ML",
+        ] {
+            let uom: Uom = serde_json::from_value(json!(code)).expect(code);
+            assert_eq!(
+                serde_json::to_value(uom).expect("serializable"),
+                json!(code)
+            );
+        }
+        for bad in [json!("CASE"), json!("ea"), json!(""), json!(null), json!(1)] {
+            assert!(serde_json::from_value::<Uom>(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn price_is_a_whole_number_of_satang_and_never_negative() {
+        for satang in [0, 1500, i64::MAX] {
+            let price: Price = serde_json::from_value(json!(satang)).expect("valid");
+            assert_eq!(price.satang(), satang);
+            assert_eq!(serde_json::to_value(price).expect("serializable"), satang);
+        }
+        assert_eq!(Price::try_from(-1), Err(DomainError::NegativePrice));
+        for bad in [json!(-1), json!(15.5), json!("1500"), json!(u64::MAX)] {
+            assert!(
+                serde_json::from_value::<Price>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn sku_detail_may_be_omitted_only_when_adding() {
+        let sku: Sku = serde_json::from_value(json!({
+            "sku_name": " โคล่า ", "uom": "EA", "price": 1500
+        }))
+        .expect("valid");
+        assert_eq!(sku.sku_name.as_str(), "โคล่า");
+        assert_eq!(sku.detail, None);
+
+        assert!(serde_json::from_value::<SkuUpdate>(json!({ "price": 1 })).is_err());
+        let update: SkuUpdate =
+            serde_json::from_value(json!({ "price": 1, "detail": null })).expect("valid");
+        assert_eq!(update.detail, None);
     }
 
     #[test]

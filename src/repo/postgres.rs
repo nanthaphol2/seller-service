@@ -1,15 +1,23 @@
 //! Postgres implementation of `SellerRepository` using runtime-checked sqlx queries.
 
-use sqlx::{FromRow, PgPool, Postgres, Row, postgres::PgArguments, query::QueryAs};
+use sqlx::{
+    FromRow, PgPool, Postgres, Row,
+    postgres::{PgArguments, PgRow},
+    query::QueryAs,
+};
 use uuid::Uuid;
 
 use super::{RepoError, RepoResult, SellerRepository};
-use crate::domain::{Seller, SellerDetails, SellerUser, TenantId, UserId};
+use crate::domain::{
+    Seller, SellerDetails, SellerSku, SellerUser, Sku, SkuUpdate, TenantId, UserId,
+};
 
 /// Unique index on active seller names per tenant (see `migrations/0001_init.sql`).
 const NAME_UNIQUE: &str = "sellers_name_active_uq";
 /// Primary key of `seller_users` (see `migrations/0002_seller_users.sql`).
 const SELLER_USERS_PK: &str = "seller_users_pk";
+/// Unique index on a seller's active SKUs (see `migrations/0003_seller_skus.sql`).
+const SKU_UNIQUE: &str = "seller_skus_name_uom_active_uq";
 
 /// Columns that make up a `Seller`. A macro (not a `const`) because `concat!`
 /// only accepts literals, and that lets every query be a `&'static str`.
@@ -17,6 +25,21 @@ macro_rules! seller_columns {
     () => {
         "id, tenant_id, name, phone, address_line, sub_district, district, province, \
          postal_code, country, created_at, updated_at"
+    };
+}
+
+/// Columns that make up a `SellerSku`. A macro for the same reason as `seller_columns!`.
+macro_rules! sku_columns {
+    () => {
+        "id, sku_name, uom, price, detail, created_at, updated_at"
+    };
+}
+
+/// Condition that picks one active SKU (`$2`) of an active seller (`$1`).
+macro_rules! active_sku {
+    () => {
+        " WHERE id = $2 AND seller_id = $1 AND deleted_at IS NULL \
+         AND EXISTS (SELECT 1 FROM sellers WHERE id = $1 AND deleted_at IS NULL)"
     };
 }
 
@@ -44,6 +67,7 @@ impl From<sqlx::Error> for RepoError {
             match db_error.constraint() {
                 Some(NAME_UNIQUE) => return Self::NameTaken,
                 Some(SELLER_USERS_PK) => return Self::UserAlreadyInSeller,
+                Some(SKU_UNIQUE) => return Self::SkuAlreadyInSeller,
                 Some(_) | None => {}
             }
         }
@@ -69,6 +93,32 @@ fn bind_details<'q>(
         .bind(address.province.as_str())
         .bind(address.postal_code.as_str())
         .bind(address.country.as_str())
+}
+
+/// Decode the rows of `sellers LEFT JOIN <items>`, where `key` is a non-null item column.
+///
+/// No rows means that the seller does not exist (`None`). The join keeps the seller's
+/// row when no item matches, so one row with a NULL `key` means that it has no items.
+///
+/// # Errors
+///
+/// Returns the first `sqlx::Error` of a row that fails to decode.
+fn joined_items<T>(rows: &[PgRow], key: &str) -> sqlx::Result<Option<Vec<T>>>
+where
+    // "for any lifetime 'r": the item may be decoded from a row borrowed for any scope.
+    T: for<'r> FromRow<'r, PgRow>,
+{
+    // Slice patterns match on the number of rows, like `case []` / `case [row]` in Python.
+    match rows {
+        [] => Ok(None),
+        [row] if row.try_get::<Option<Uuid>, _>(key)?.is_none() => Ok(Some(Vec::new())),
+        // Collecting into a `Result` stops at the first row that fails to decode.
+        rows => rows
+            .iter()
+            .map(T::from_row)
+            .collect::<Result<_, _>>()
+            .map(Some),
+    }
 }
 
 /// Repository backed by a Postgres connection pool.
@@ -182,17 +232,7 @@ impl SellerRepository for PgSellerRepository {
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
-        // Slice patterns match on the number of rows, like `case []` / `case [row]` in Python.
-        Ok(match rows.as_slice() {
-            [] => None,
-            [row] if row.try_get::<Option<Uuid>, _>("user_id")?.is_none() => Some(Vec::new()),
-            // Collecting into a `Result` stops at the first row that fails to decode.
-            rows => Some(
-                rows.iter()
-                    .map(SellerUser::from_row)
-                    .collect::<Result<_, _>>()?,
-            ),
-        })
+        Ok(joined_items(&rows, "user_id")?)
     }
 
     async fn remove_user(&self, seller_id: Uuid, user_id: UserId) -> RepoResult<bool> {
@@ -203,6 +243,79 @@ impl SellerRepository for PgSellerRepository {
         )
         .bind(seller_id)
         .bind(user_id.as_uuid())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn add_sku(&self, seller_id: Uuid, sku: &Sku) -> RepoResult<Option<SellerSku>> {
+        // As in `add_user`, a missing or deleted seller selects no row to insert.
+        Ok(sqlx::query_as(concat!(
+            "INSERT INTO seller_skus (seller_id, id, sku_name, uom, price, detail) \
+             SELECT id, $2, $3, $4, $5, $6 FROM sellers WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING ",
+            sku_columns!()
+        ))
+        .bind(seller_id)
+        .bind(Uuid::now_v7())
+        .bind(sku.sku_name.as_str())
+        .bind(sku.uom)
+        .bind(sku.price.satang())
+        .bind(sku.detail.as_ref().map(|detail| detail.as_str()))
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn list_skus(
+        &self,
+        seller_id: Uuid,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> RepoResult<Option<Vec<SellerSku>>> {
+        // LATERAL runs the subquery for the seller's row, so its LIMIT stops the index
+        // scan after one page. With a plain join Postgres read and sorted every SKU.
+        let rows = sqlx::query(concat!(
+            "SELECT k.* FROM sellers s LEFT JOIN LATERAL (SELECT ",
+            sku_columns!(),
+            " FROM seller_skus WHERE seller_id = s.id AND deleted_at IS NULL AND id > $2 \
+             ORDER BY id LIMIT $3) k ON true \
+             WHERE s.id = $1 AND s.deleted_at IS NULL ORDER BY k.id"
+        ))
+        .bind(seller_id)
+        .bind(after.unwrap_or(Uuid::nil()))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(joined_items(&rows, "id")?)
+    }
+
+    async fn update_sku(
+        &self,
+        seller_id: Uuid,
+        sku_id: Uuid,
+        update: &SkuUpdate,
+    ) -> RepoResult<Option<SellerSku>> {
+        Ok(sqlx::query_as(concat!(
+            "UPDATE seller_skus SET price = $3, detail = $4, updated_at = now()",
+            active_sku!(),
+            " RETURNING ",
+            sku_columns!()
+        ))
+        .bind(seller_id)
+        .bind(sku_id)
+        .bind(update.price.satang())
+        .bind(update.detail.as_ref().map(|detail| detail.as_str()))
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn soft_delete_sku(&self, seller_id: Uuid, sku_id: Uuid) -> RepoResult<bool> {
+        let result = sqlx::query(concat!(
+            "UPDATE seller_skus SET deleted_at = now(), updated_at = now()",
+            active_sku!()
+        ))
+        .bind(seller_id)
+        .bind(sku_id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -268,6 +381,10 @@ mod tests {
         assert!(matches!(
             repo_error("seller_users_pk"),
             RepoError::UserAlreadyInSeller
+        ));
+        assert!(matches!(
+            repo_error("seller_skus_name_uom_active_uq"),
+            RepoError::SkuAlreadyInSeller
         ));
         assert!(matches!(repo_error("sellers_pkey"), RepoError::Backend(_)));
     }

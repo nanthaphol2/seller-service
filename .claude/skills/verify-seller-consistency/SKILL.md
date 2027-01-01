@@ -97,6 +97,6 @@ Assumed, not proved:
   after waiting for a lock, and the unique index lets one of several competing writers win.
 - Names are compared as Postgres `lower()` does. The model starts from names already lower-cased.
 
-Left out: validation, address and phone fields, timestamps, timeouts (after a 408 the write may still
+Left out: the `seller_users` and `seller_skus` tables, validation, address and phone fields, timestamps, timeouts (after a 408 the write may still
 have happened), lost updates between two `PUT`s (the last one wins, by design), and tenant
 authorization (the gateway's job). A seller created during a walk may or may not appear in it.

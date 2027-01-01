@@ -1,4 +1,4 @@
-//! Storage abstraction for sellers and their users.
+//! Storage abstraction for sellers, their users and their SKUs.
 //!
 //! Handlers depend on the `SellerRepository` trait rather than on Postgres
 //! directly, so tests can swap in the in-memory implementation.
@@ -7,7 +7,9 @@ use std::future::Future;
 
 use uuid::Uuid;
 
-use crate::domain::{Seller, SellerDetails, SellerUser, TenantId, UserId};
+use crate::domain::{
+    Seller, SellerDetails, SellerSku, SellerUser, Sku, SkuUpdate, TenantId, UserId,
+};
 
 #[cfg(test)]
 pub mod memory;
@@ -22,6 +24,9 @@ pub enum RepoError {
     /// The user already belongs to the seller.
     #[error("user already in seller")]
     UserAlreadyInSeller,
+    /// The seller already has an active SKU with this name (case-insensitive) and unit.
+    #[error("sku already in seller")]
+    SkuAlreadyInSeller,
     /// Any other storage failure.
     #[error(transparent)]
     Backend(#[from] anyhow::Error),
@@ -30,7 +35,7 @@ pub enum RepoError {
 /// Shorthand for repository results.
 pub type RepoResult<T> = Result<T, RepoError>;
 
-/// Persistence operations for sellers and the users that belong to them.
+/// Persistence operations for sellers, their users and their SKUs.
 ///
 /// Every method ignores soft-deleted sellers: to callers they do not exist.
 ///
@@ -121,5 +126,55 @@ pub trait SellerRepository: Send + Sync + 'static {
         &self,
         seller_id: Uuid,
         user_id: UserId,
+    ) -> impl Future<Output = RepoResult<bool>> + Send;
+
+    /// Add a SKU to an active seller, always as a new row.
+    ///
+    /// Returns `Ok(None)` if the seller does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `RepoError::SkuAlreadyInSeller` if the seller already has an active SKU
+    /// with the same name and unit.
+    fn add_sku(
+        &self,
+        seller_id: Uuid,
+        sku: &Sku,
+    ) -> impl Future<Output = RepoResult<Option<SellerSku>>> + Send;
+
+    /// List an active seller's active SKUs ordered by id (keyset pagination).
+    ///
+    /// Returns `Ok(None)` if the seller does not exist, and an empty list if it has
+    /// no SKUs after the cursor.
+    ///
+    /// # Arguments
+    ///
+    /// * `seller_id` - The seller whose SKUs to return.
+    /// * `after` - Return only SKUs with an id greater than this.
+    /// * `limit` - Maximum number of SKUs to return.
+    fn list_skus(
+        &self,
+        seller_id: Uuid,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> impl Future<Output = RepoResult<Option<Vec<SellerSku>>>> + Send;
+
+    /// Replace an active SKU's editable fields and refresh `updated_at`.
+    ///
+    /// Returns `Ok(None)` if the seller does not exist or the SKU is not in it.
+    fn update_sku(
+        &self,
+        seller_id: Uuid,
+        sku_id: Uuid,
+        update: &SkuUpdate,
+    ) -> impl Future<Output = RepoResult<Option<SellerSku>>> + Send;
+
+    /// Soft-delete an active SKU.
+    ///
+    /// Returns `false` if the seller does not exist or the SKU is not in it.
+    fn soft_delete_sku(
+        &self,
+        seller_id: Uuid,
+        sku_id: Uuid,
     ) -> impl Future<Output = RepoResult<bool>> + Send;
 }

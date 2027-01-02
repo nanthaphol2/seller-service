@@ -16,6 +16,8 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+use crate::json_object;
+
 /// Maximum length of a seller name in Unicode characters.
 const NAME_MAX_LEN: usize = 200;
 /// Maximum length of the street part of an address in Unicode characters.
@@ -298,6 +300,7 @@ pub struct SellerDetails {
     #[sqlx(try_from = "String")]
     pub phone: Phone,
     /// Postal address. `flatten` reads it from the same row's columns.
+    #[serde(deserialize_with = "json_object::deserialize")]
     #[sqlx(flatten)]
     pub address: Address,
 }

@@ -47,6 +47,7 @@ The server shuts down gracefully on both SIGINT and SIGTERM, so `docker stop` ex
     ├── config.rs           reads DATABASE_URL and PORT
     ├── domain.rs           validated types (Text<MAX>, Phone, CountryCode, Uom, Price, ...) and DTOs
     ├── error.rs            AppError and its mapping to status codes and JSON bodies
+    ├── json_object.rs      reads a struct from a JSON object only, never from an array
     ├── routes.rs           router, request types, handlers and the API tests
     └── repo/
         ├── mod.rs          SellerRepository trait and RepoError

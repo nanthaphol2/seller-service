@@ -38,7 +38,7 @@ edit() { $V request $R "$1" PUT "/sellers/$2/skus/$3" "$4"; }  # status seller s
 - **Edit.** `edit 200 $s1 $k '{"price":1800,"detail":"325 ml"}'`. Only `price`, `detail` and
   `updated_at` change.
 - **Bad edits.** `edit 422` with `{"price":1}`, with `{"price":-1,"detail":null}` and with
-  `{"price":1,"detail":null,"uom":"CS"}`.
+  `{"price":1,"detail":null,"uom":"CS"}`. An array is refused too: `edit 422 $s1 $k '[7,null]'`.
 - **Other seller's SKU.** `edit 404 $s2 $k '{"price":1,"detail":null}'` and
   `$V request $R 404 DELETE /sellers/$s2/skus/$k`.
 - **Pages.** `next=$($V request $R 200 GET "/sellers/$s1/skus?limit=1" | $V json next_cursor)`, then
@@ -47,6 +47,7 @@ edit() { $V request $R "$1" PUT "/sellers/$2/skus/$3" "$4"; }  # status seller s
   `edit 404 $s1 $k '{"price":1,"detail":null}'`. The list no longer has it.
 - **Add again.** `sku 201 $s1 Cola EA` returns a new `id`.
 - **Bad bodies.** `sku 422 $s1 Cola CASE`, `sku 422 $s1 Cola ea` and `sku 422 $s1 " " EA`.
+- **Array body.** `$V request $R 422 POST /sellers/$s1/skus '["arr","EA",1,null]'`.
 - **Bad query and ids.** `limit=0` and `limit=101` are 422. `after=x` and `/sellers/x/skus` are 400.
 - **Proof.** `$V sql $R "SELECT id, sku_name, uom, price, detail, deleted_at FROM seller_skus WHERE seller_id = '$s1' ORDER BY id"`
   shows the deleted row with `deleted_at`, and one active `Cola EA`.

@@ -29,6 +29,10 @@ Preconditions: baseline.
   let it through.
 - **Unknown field.** `$V request $R 422 POST /sellers "{\"tenant_id\":\"$T1\",\"name\":\"x\",\"email\":\"a\",$A}"`.
   The error names `email`.
+- **Array body.** `$V request $R 422 POST /sellers "[\"$T1\",\"x\",\"021234567\",${A#*address\":}]"`. The
+  values are valid and in field order. The error is `the body must be a JSON object, not an array`.
+- **Array address.** `$V request $R 422 POST /sellers "{\"tenant_id\":\"$T1\",\"name\":\"x\",\"phone\":\"021234567\",\"address\":[\"1 Rd\",\"a\",\"b\",\"c\",\"10110\",\"TH\"]}"`.
+  The error names `address`.
 - **Malformed JSON.** `$V request $R 400 POST /sellers '{'`.
 - **No body or content type.** `$V request $R 415 POST /sellers`.
 - **Proof.** `$V sql $R "SELECT tenant_id, name, country, deleted_at FROM sellers ORDER BY id"` lists

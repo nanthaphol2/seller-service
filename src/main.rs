@@ -3,6 +3,7 @@
 mod config;
 mod domain;
 mod error;
+mod json_object;
 mod repo;
 mod routes;
 

@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{FromRequest, FromRequestParts, State},
+    extract::{FromRequest, FromRequestParts, Request, State},
     http::StatusCode,
     routing::{delete, get, put},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{
@@ -23,6 +23,7 @@ use crate::{
         TenantId, UserId,
     },
     error::AppError,
+    json_object::{self, ObjectOrArray},
     repo::SellerRepository,
 };
 
@@ -57,10 +58,29 @@ impl<R> Clone for AppState<R> {
     }
 }
 
-/// `axum::Json`, but rejections become `AppError` so they get the JSON error body.
-#[derive(FromRequest)]
-#[from_request(via(axum::Json), rejection(AppError))]
+/// `axum::Json`, but the body must be a JSON object, and rejections become `AppError` so they
+/// get the JSON error body.
 pub struct AppJson<T>(pub T);
+
+// Written by hand because `#[derive(FromRequest)]` cannot reject a body after it is parsed.
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for AppJson<T> {
+    type Rejection = AppError;
+
+    /// Read the body as a `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AppError::Json` if axum rejects the body, and `AppError::Validation` if the
+    /// body is a JSON array.
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::from_request(request, state).await?.0 {
+            ObjectOrArray::Object(value) => Ok(Self(value)),
+            ObjectOrArray::Array => Err(AppError::Validation(
+                "the body must be a JSON object, not an array".to_owned(),
+            )),
+        }
+    }
+}
 
 /// `axum::extract::Path` with `AppError` rejections (e.g. 400 for a non-UUID id).
 #[derive(FromRequestParts)]
@@ -82,6 +102,7 @@ pub struct CreateSellerRequest {
     tenant_id: TenantId,
     name: SellerName,
     phone: Phone,
+    #[serde(deserialize_with = "json_object::deserialize")]
     address: Address,
 }
 

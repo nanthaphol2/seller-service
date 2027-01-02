@@ -23,6 +23,9 @@ Preconditions: baseline. `new 201 $T1 Taken; id=$(new 201 $T1 Mine | $V json id)
 - **Tenant change.** `$V request $R 422 PUT /sellers/$id "{\"tenant_id\":\"$T2\",\"name\":\"NEW\",$A}"`.
   The error names `tenant_id`.
 - **Missing field.** `$V request $R 422 PUT /sellers/$id '{"name":"NEW"}'`.
+- **Array body.** `$V request $R 422 PUT /sellers/$id "[\"x\",\"021234567\",${A#*address\":}]"`.
+- **Array address.** `$V request $R 422 PUT /sellers/$id '{"name":"x","phone":"021234567","address":["1 Rd","a","b","c","10110","TH"]}'`.
+  The error names `address`.
 - **Unknown id.** `$V request $R 404 PUT /sellers/0193b3a4-7c00-7000-8000-0000000000ff "{\"name\":\"x\",$A}"`.
 - **Proof.** `$V request $R 200 GET /sellers/$id` still shows `NEW` after the rejected requests, and
   `$V sql $R "SELECT name, tenant_id, updated_at > created_at AS updated FROM sellers ORDER BY id"`

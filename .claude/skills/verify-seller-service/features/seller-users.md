@@ -42,6 +42,7 @@ add() { $V request $R "$1" POST "/sellers/$2/users" "{\"user_id\":\"$3\"}"; }  #
 - **Add again.** `add 201 $s1 ${U}a`.
 - **Bad bodies.** `add 422 $s1 x`, `add 422 $s1 00000000-0000-0000-0000-000000000000`, and
   `$V request $R 422 POST /sellers/$s1/users "{\"user_id\":\"${U}d\",\"role\":\"x\"}"`.
+- **Array body.** `$V request $R 422 POST /sellers/$s1/users "[\"${U}d\"]"`.
 - **Bad limit.** `$V request $R 422 GET "/sellers/$s1/users?limit=0"`, and the same with `limit=101`.
 - **Bad UUIDs.** `$V request $R 400 GET "/sellers/$s1/users?after=x"`,
   `$V request $R 400 GET /sellers/x/users`, `add 400 x ${U}a`, and

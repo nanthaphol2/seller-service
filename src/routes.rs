@@ -384,11 +384,21 @@ mod tests {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        send_text(app, method, uri, body.map(|json| json.to_string())).await
+    }
+
+    /// `send` with the body as raw text, which need not be valid JSON.
+    async fn send_text(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<String>,
+    ) -> (StatusCode, Value) {
         let builder = Request::builder().method(method).uri(uri);
         let request = match body {
-            Some(json) => builder
+            Some(text) => builder
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json.to_string())),
+                .body(Body::from(text)),
             None => builder.body(Body::empty()),
         }
         .expect("valid request");
@@ -935,6 +945,16 @@ mod tests {
         page
     }
 
+    /// Everything the API shows: all sellers, and the users and SKUs of `seller_id`.
+    async fn stored(app: &Router, seller_id: &str) -> Value {
+        let (_, sellers) = send(app, Method::GET, "/sellers", None).await;
+        json!({
+            "sellers": sellers["items"],
+            "users": users_page(app, seller_id, "").await["items"],
+            "skus": skus_page(app, seller_id, "").await["items"],
+        })
+    }
+
     #[tokio::test]
     async fn added_sku_is_listed() {
         let app = app();
@@ -1170,6 +1190,82 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "{seller}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn json_arrays_are_rejected_and_change_nothing() {
+        let app = app();
+        let id = create(&app, "Shop").await;
+        add_user_to(&app, &id, USERS[0]).await;
+        let sku_id = new_sku(&app, &id, "Cola", "EA").await;
+        let detail = json!({ "price": 1500, "detail": "325 ml" });
+        edit_sku(&app, &id, &sku_id, detail).await;
+        let before = stored(&app, &id).await;
+
+        let seller = format!("/sellers/{id}");
+        let users = format!("{seller}/users");
+        let skus = format!("{seller}/skus");
+        let sku = format!("{skus}/{sku_id}");
+        let phone = "021234567";
+        let address = &details("x")["address"];
+        let address_fields_in_order = json!(["1 Rd", "a", "b", "c", "10110", "TH"]);
+        let create_array = json!([TENANT, "Array", phone, address]);
+        let mut create_address = create_body(TENANT, "Array address");
+        create_address["address"] = address_fields_in_order.clone();
+        let mut update_address = details("Updated address");
+        update_address["address"] = address_fields_in_order;
+
+        let mut wrong = Vec::new();
+        for (method, uri, body, error_contains) in [
+            (Method::POST, "/sellers", create_array, "JSON object"),
+            (
+                Method::PUT,
+                &seller,
+                json!(["Updated", phone, address]),
+                "JSON object",
+            ),
+            (Method::POST, &users, json!([USERS[1]]), "JSON object"),
+            (
+                Method::POST,
+                &skus,
+                json!(["arr", "EA", 1, null]),
+                "JSON object",
+            ),
+            (Method::PUT, &sku, json!([7, null]), "JSON object"),
+            (Method::POST, "/sellers", create_address, "address"),
+            (Method::PUT, &seller, update_address, "address"),
+        ] {
+            let case = format!("{method} {uri} {body}");
+            let (status, answer) = send(&app, method, uri, Some(body)).await;
+            let explained = answer["error"]
+                .as_str()
+                .is_some_and(|message| message.contains(error_contains));
+            if status != StatusCode::UNPROCESSABLE_ENTITY || !explained {
+                wrong.push(format!("{case}\n    -> {status} {answer}"));
+            }
+        }
+        let after = stored(&app, &id).await;
+        if after != before {
+            wrong.push(format!(
+                "stored data changed\n    from {before}\n    to   {after}"
+            ));
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong, expected 422 and no change:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_json_is_a_bad_request() {
+        let app = app();
+        let uri = format!("/sellers/{MISSING_ID}/skus/{MISSING_ID}");
+        for text in [r#"{"price":7,"#, "[7,", "[7,null] x"] {
+            let (status, error) = send_text(&app, Method::PUT, &uri, Some(text.to_owned())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text} {error}");
         }
     }
 }
